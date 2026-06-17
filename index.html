@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>three — open world on a sphere</title>
+    <style>
+      html, body { margin: 0; padding: 0; height: 100%; background: #000; color: #fff; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow: hidden; }
+      #app { position: fixed; inset: 0; }
+      #hud { position: fixed; top: 12px; left: 12px; font-size: 12px; line-height: 1.4; pointer-events: none; mix-blend-mode: difference; }
+      #click-to-play {
+        position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+        background: rgba(0,0,0,0.6); color: #fff; font-size: 14px; letter-spacing: 0.05em;
+        cursor: pointer; user-select: none;
+      }
+      #click-to-play.hidden { display: none; }
+      #click-to-play .panel { border: 1px solid #fff; padding: 18px 24px; text-align: center; }
+      #click-to-play .panel b { display: block; font-size: 16px; margin-bottom: 8px; }
+    </style>
+  </head>
+  <body>
+    <div id="app"></div>
+    <div id="hud">three.makeacompany.ai · v0.1.0</div>
+    <div id="click-to-play">
+      <div class="panel">
+        <b>click to play</b>
+        WASD to walk · mouse to look · shift to run · esc to release
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
