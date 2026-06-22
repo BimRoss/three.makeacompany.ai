@@ -2,9 +2,18 @@ import * as THREE from 'three'
 import { World, CHUNK_HEIGHT } from './world'
 
 const WANDER_SPEED = 1.8
+const FLY_SPEED = 3.4
 const WANDER_RADIUS = 28
 const DIRECTION_CHANGE_INTERVAL = 4.0
 const STEP_BOB_HZ = 2.2
+const FLY_BURST_MIN = 8
+const FLY_BURST_MAX = 16
+const GROUND_BURST_MIN = 10
+const GROUND_BURST_MAX = 22
+const FLY_ALT_MIN = 12
+const FLY_ALT_MAX = 32
+
+type Mode = 'walk' | 'fly'
 
 interface NPC {
   group: THREE.Group
@@ -17,6 +26,9 @@ interface NPC {
   armL: THREE.Mesh
   armR: THREE.Mesh
   walkPhase: number
+  mode: Mode
+  modeTimer: number
+  flyTargetAlt: number
 }
 
 export class NPCManager {
@@ -37,45 +49,75 @@ export class NPCManager {
   update(dt: number, world: World) {
     for (const npc of this.npcs) {
       npc.dirTimer -= dt
+      npc.modeTimer -= dt
       const dx = npc.position.x - this.player.x
       const dz = npc.position.z - this.player.z
       const distFromPlayer = Math.hypot(dx, dz)
 
+      if (npc.modeTimer <= 0) {
+        if (npc.mode === 'walk') {
+          npc.mode = 'fly'
+          npc.modeTimer = FLY_BURST_MIN + Math.random() * (FLY_BURST_MAX - FLY_BURST_MIN)
+          const ground = surfaceY(world, npc.position.x, npc.position.z) ?? npc.position.y
+          npc.flyTargetAlt = ground + FLY_ALT_MIN + Math.random() * (FLY_ALT_MAX - FLY_ALT_MIN)
+        } else {
+          npc.mode = 'walk'
+          npc.modeTimer = GROUND_BURST_MIN + Math.random() * (GROUND_BURST_MAX - GROUND_BURST_MIN)
+        }
+      }
+
       if (npc.dirTimer <= 0) {
         npc.dirTimer = DIRECTION_CHANGE_INTERVAL * (0.5 + Math.random())
         if (distFromPlayer > WANDER_RADIUS) {
-          // Head back toward player.
           npc.yawTarget = Math.atan2(this.player.x - npc.position.x, this.player.z - npc.position.z)
         } else {
           npc.yawTarget = Math.random() * Math.PI * 2
         }
       }
 
-      // Smooth yaw toward target.
       const yawDiff = wrapAngle(npc.yawTarget - npc.yaw)
       npc.yaw += yawDiff * Math.min(1, dt * 3)
 
       const dirX = Math.sin(npc.yaw)
       const dirZ = Math.cos(npc.yaw)
-      npc.position.x += dirX * WANDER_SPEED * dt
-      npc.position.z += dirZ * WANDER_SPEED * dt
+      const speed = npc.mode === 'fly' ? FLY_SPEED : WANDER_SPEED
+      npc.position.x += dirX * speed * dt
+      npc.position.z += dirZ * speed * dt
 
-      // Snap to surface y.
-      const groundY = surfaceY(world, npc.position.x, npc.position.z)
-      if (groundY !== null) {
-        npc.position.y = groundY + 1
+      if (npc.mode === 'fly') {
+        // Drift toward target altitude with a gentle hover bob.
+        const ascend = npc.flyTargetAlt - npc.position.y
+        npc.position.y += Math.sign(ascend) * Math.min(Math.abs(ascend), 3.5 * dt)
+      } else {
+        const groundY = surfaceY(world, npc.position.x, npc.position.z)
+        if (groundY !== null) {
+          // Ease down to the surface rather than snapping (matters right after a landing).
+          const target = groundY + 1
+          const diff = target - npc.position.y
+          if (Math.abs(diff) < 0.1) npc.position.y = target
+          else npc.position.y += Math.sign(diff) * Math.min(Math.abs(diff), 8 * dt)
+        }
       }
 
       npc.group.position.copy(npc.position)
+      // Slight pitch-back when flying so they look like they're soaring.
       npc.group.rotation.y = npc.yaw
 
-      // Walk animation.
       npc.walkPhase += dt * STEP_BOB_HZ * Math.PI * 2
-      const swing = Math.sin(npc.walkPhase) * 0.5
-      npc.legL.rotation.x = swing
-      npc.legR.rotation.x = -swing
-      npc.armL.rotation.x = -swing * 0.8
-      npc.armR.rotation.x = swing * 0.8
+      if (npc.mode === 'fly') {
+        // Arms swept back, legs trailing — flapping cadence.
+        const flap = Math.sin(npc.walkPhase * 1.4) * 0.6
+        npc.armL.rotation.x = -1.2 + flap
+        npc.armR.rotation.x = -1.2 + flap
+        npc.legL.rotation.x = 0.25
+        npc.legR.rotation.x = -0.25
+      } else {
+        const swing = Math.sin(npc.walkPhase) * 0.5
+        npc.legL.rotation.x = swing
+        npc.legR.rotation.x = -swing
+        npc.armL.rotation.x = -swing * 0.8
+        npc.armR.rotation.x = swing * 0.8
+      }
     }
   }
 
@@ -167,6 +209,9 @@ export class NPCManager {
       armL,
       armR,
       walkPhase: Math.random() * Math.PI * 2,
+      mode: 'walk' as Mode,
+      modeTimer: GROUND_BURST_MIN + Math.random() * (GROUND_BURST_MAX - GROUND_BURST_MIN),
+      flyTargetAlt: py + FLY_ALT_MIN,
     }
   }
 }

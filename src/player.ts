@@ -11,6 +11,9 @@ const GRAVITY = -26
 const MOUSE_SENSITIVITY = 0.0022
 const MAX_PITCH = Math.PI / 2 - 0.02
 const TERMINAL_VELOCITY = -40
+const FLY_SPEED = 9.0
+const FLY_RUN_MULTIPLIER = 2.2
+const FLY_VERTICAL_SPEED = 7.5
 
 export class Player {
   position = new THREE.Vector3(0.5, 0, 0.5)
@@ -18,6 +21,15 @@ export class Player {
   yaw = 0
   pitch = 0
   onGround = false
+  flying = false
+
+  toggleFly() {
+    this.flying = !this.flying
+    if (this.flying) {
+      this.velocity.y = 0
+      this.onGround = false
+    }
+  }
 
   spawn(world: World) {
     // Find ground at origin.
@@ -52,6 +64,22 @@ export class Player {
     if (keys.has('KeyA')) wish.sub(right)
     if (wish.lengthSq() > 0) wish.normalize()
     const running = keys.has('ShiftLeft') || keys.has('ShiftRight')
+
+    if (this.flying) {
+      const speed = FLY_SPEED * (running ? FLY_RUN_MULTIPLIER : 1)
+      this.velocity.x = wish.x * speed
+      this.velocity.z = wish.z * speed
+      let vy = 0
+      if (keys.has('Space')) vy += FLY_VERTICAL_SPEED
+      if (keys.has('KeyC') || keys.has('ControlLeft') || keys.has('ControlRight')) vy -= FLY_VERTICAL_SPEED
+      this.velocity.y = vy
+      this.moveAxis(world, 'x', this.velocity.x * dt)
+      this.moveAxis(world, 'z', this.velocity.z * dt)
+      this.moveAxis(world, 'y', this.velocity.y * dt)
+      this.onGround = false
+      return
+    }
+
     const speed = WALK_SPEED * (running ? RUN_MULTIPLIER : 1)
     this.velocity.x = wish.x * speed
     this.velocity.z = wish.z * speed

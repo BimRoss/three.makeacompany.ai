@@ -310,21 +310,36 @@ function placeBuilding(c: Chunk, spec: BuildingSpec, groundY: number[][]) {
 
   const wall = spec.dark ? CONCRETE_DARK : CONCRETE_LIGHT
   const altWindow = spec.dark ? GLASS_LIT_YELLOW : GLASS_DARK
+
+  // Some buildings step in halfway up — narrower upper tier, terraced rooftops at the setback.
+  const stepRoll = hash01(c.cx, c.cz, SEED ^ 0x71E5)
+  const stepped = stepRoll > 0.55 && spec.width > 4 && spec.depth > 4 && spec.height > 14
+  const stepAt = stepped ? base + Math.floor(spec.height * (0.45 + stepRoll * 0.2)) : -1
+  const upperShrink = stepped ? 1 : 0
+  const upperCellX = spec.cellX + upperShrink
+  const upperCellZ = spec.cellZ + upperShrink
+  const upperW = spec.width - upperShrink * 2
+  const upperD = spec.depth - upperShrink * 2
+
   const top = base + spec.height
 
   for (let ly = base + 1; ly <= top; ly++) {
-    for (let lx = spec.cellX; lx < spec.cellX + spec.width; lx++) {
-      for (let lz = spec.cellZ; lz < spec.cellZ + spec.depth; lz++) {
-        const isEdgeX = lx === spec.cellX || lx === spec.cellX + spec.width - 1
-        const isEdgeZ = lz === spec.cellZ || lz === spec.cellZ + spec.depth - 1
+    const tierTopHalf = stepped && ly > stepAt
+    const cellX = tierTopHalf ? upperCellX : spec.cellX
+    const cellZ = tierTopHalf ? upperCellZ : spec.cellZ
+    const w = tierTopHalf ? upperW : spec.width
+    const d = tierTopHalf ? upperD : spec.depth
+
+    for (let lx = cellX; lx < cellX + w; lx++) {
+      for (let lz = cellZ; lz < cellZ + d; lz++) {
+        const isEdgeX = lx === cellX || lx === cellX + w - 1
+        const isEdgeZ = lz === cellZ || lz === cellZ + d - 1
         if (ly === top) {
           c.set(lx, ly, lz, ROOF)
         } else if (isEdgeX || isEdgeZ) {
-          // Window pattern: every other row, every other column on the surface.
           const wallRow = (ly - base) % 2 === 0
           const wallCol = ((lx + lz + spec.litSeed) % 2) === 0
           if (wallRow && wallCol && ly > base + 2) {
-            // Lit or dark window: choose by seed + per-cell roll for color variety.
             const lit = hash01(c.cx * 31 + lx, c.cz * 31 + lz, SEED ^ 0x9C1E) > 0.55
             if (lit) {
               const pick = LIT_WINDOWS[(spec.litSeed + lx + lz) % LIT_WINDOWS.length]
@@ -335,18 +350,159 @@ function placeBuilding(c: Chunk, spec: BuildingSpec, groundY: number[][]) {
           } else {
             c.set(lx, ly, lz, wall)
           }
-        } else {
-          // interior left hollow (we never see it) — leave AIR
+        }
+      }
+    }
+
+    // Step terrace: lay a thin roof slab where the building shrinks.
+    if (stepped && ly === stepAt + 1) {
+      for (let lx = spec.cellX; lx < spec.cellX + spec.width; lx++) {
+        for (let lz = spec.cellZ; lz < spec.cellZ + spec.depth; lz++) {
+          if (lx < cellX || lx >= cellX + w || lz < cellZ || lz >= cellZ + d) {
+            // outside the upper footprint but inside the lower — that's the terrace
+            const present = c.get(lx, ly, lz)
+            if (present === AIR) c.set(lx, ly, lz, ROOF)
+          }
+        }
+      }
+      // Sprinkle planter leaves around the terrace edge so towers look overgrown.
+      const greens = [LEAVES, LEAVES, LEAVES, FLOWER_PINK, FLOWER_YELLOW]
+      for (let lx = spec.cellX; lx < spec.cellX + spec.width; lx++) {
+        for (let lz = spec.cellZ; lz < spec.cellZ + spec.depth; lz++) {
+          if (lx < cellX || lx >= cellX + w || lz < cellZ || lz >= cellZ + d) {
+            const plant = hash01(c.cx * 17 + lx, c.cz * 17 + lz, SEED ^ 0xCAFE)
+            if (plant > 0.5) {
+              const pick = greens[Math.floor(plant * greens.length) % greens.length]
+              if (c.get(lx, ly + 1, lz) === AIR) c.set(lx, ly + 1, lz, pick)
+            }
+          }
         }
       }
     }
   }
+
+  // Vine columns: hang LEAVES down from upper edges along one face. Reads "jungle".
+  const vineRoll = hash01(c.cx, c.cz, SEED ^ 0xB155)
+  if (vineRoll > 0.35) {
+    const face = Math.floor(vineRoll * 4) % 4
+    const vineLen = 3 + Math.floor(vineRoll * 6)
+    const vineStartY = top - 1
+    for (let i = 0; i < vineLen; i++) {
+      const ly = vineStartY - i
+      if (ly <= base + 1) break
+      const place = (lx: number, lz: number) => {
+        if (c.get(lx, ly, lz) === AIR) c.set(lx, ly, lz, LEAVES)
+      }
+      if (face === 0) {
+        const lz = spec.cellZ - 1
+        if (lz >= 0) for (let lx = spec.cellX + 1; lx < spec.cellX + spec.width - 1; lx += 2) place(lx, lz)
+      } else if (face === 1) {
+        const lz = spec.cellZ + spec.depth
+        if (lz < CHUNK_SIZE) for (let lx = spec.cellX + 1; lx < spec.cellX + spec.width - 1; lx += 2) place(lx, lz)
+      } else if (face === 2) {
+        const lx = spec.cellX - 1
+        if (lx >= 0) for (let lz = spec.cellZ + 1; lz < spec.cellZ + spec.depth - 1; lz += 2) place(lx, lz)
+      } else {
+        const lx = spec.cellX + spec.width
+        if (lx < CHUNK_SIZE) for (let lz = spec.cellZ + 1; lz < spec.cellZ + spec.depth - 1; lz += 2) place(lx, lz)
+      }
+    }
+  }
+
+  // Rooftop garden: drop leaves/flowers on top tier roof.
+  const roofGardenRoll = hash01(c.cx, c.cz, SEED ^ 0x6A8D)
+  if (roofGardenRoll > 0.4) {
+    const cellX = stepped ? upperCellX : spec.cellX
+    const cellZ = stepped ? upperCellZ : spec.cellZ
+    const w = stepped ? upperW : spec.width
+    const d = stepped ? upperD : spec.depth
+    for (let lx = cellX + 1; lx < cellX + w - 1; lx++) {
+      for (let lz = cellZ + 1; lz < cellZ + d - 1; lz++) {
+        const r = hash01(c.cx * 23 + lx, c.cz * 23 + lz, SEED ^ 0x33A1)
+        if (r > 0.65) {
+          const block = r > 0.92 ? FLOWER_BLOCKS[Math.floor(r * 1000) % FLOWER_BLOCKS.length] : LEAVES
+          if (c.get(lx, top + 1, lz) === AIR) c.set(lx, top + 1, lz, block)
+        }
+      }
+    }
+  }
+
   // Rooftop lamp on tall towers — a single yellow bulb to suggest aircraft warning lights.
   if (spec.height > 18) {
     const cxLocal = spec.cellX + Math.floor(spec.width / 2)
     const czLocal = spec.cellZ + Math.floor(spec.depth / 2)
     c.set(cxLocal, top + 1, czLocal, LAMP_POST)
     c.set(cxLocal, top + 2, czLocal, LAMP_BULB)
+  }
+}
+
+// Floating island: a deterministic island of stone+grass with foliage, hovering above the chunk.
+// Reads "weird modular jungle" — flight makes them reachable.
+function placeFloatingIsland(c: Chunk) {
+  const roll = hash01(c.cx, c.cz, SEED ^ 0xF10A7)
+  // Higher chance over city footprint so the skyline gets surreal.
+  const cd = cityDensity(c.cx * CHUNK_SIZE + CHUNK_SIZE / 2, c.cz * CHUNK_SIZE + CHUNK_SIZE / 2)
+  const threshold = 0.85 - cd * 0.25
+  if (roll < threshold) return
+
+  const cellX = 4 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xF10B1) * 6)
+  const cellZ = 4 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xF10C2) * 6)
+  const radius = 2 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xF10D3) * 3)
+  const altitude = 55 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xF10E4) * 28)
+  const flavor = hash01(c.cx, c.cz, SEED ^ 0xF10F5)
+
+  // Disc body: stone underneath, grass on top, taper to a point below for a "torn-off" look.
+  for (let lx = cellX - radius; lx <= cellX + radius; lx++) {
+    for (let lz = cellZ - radius; lz <= cellZ + radius; lz++) {
+      if (lx < 0 || lx >= CHUNK_SIZE || lz < 0 || lz >= CHUNK_SIZE) continue
+      const dx = lx - cellX
+      const dz = lz - cellZ
+      const r2 = dx * dx + dz * dz
+      if (r2 > radius * radius) continue
+      const depth = Math.max(1, Math.floor(radius - Math.sqrt(r2) + 1))
+      for (let dy = 0; dy < depth; dy++) {
+        const ly = altitude - dy
+        if (ly < 0 || ly >= CHUNK_HEIGHT) continue
+        const block = dy === 0 ? GRASS : (dy < depth - 1 ? DIRT : STONE)
+        if (c.get(lx, ly, lz) === AIR) c.set(lx, ly, lz, block)
+      }
+      // Hanging vines beneath the rim.
+      if (r2 >= (radius - 1) * (radius - 1)) {
+        const vineLen = 2 + Math.floor(hash01(c.cx * 7 + lx, c.cz * 7 + lz, SEED ^ 0x1ABE) * 4)
+        for (let v = 1; v <= vineLen; v++) {
+          const ly = altitude - depth - v + 1
+          if (ly < 0) break
+          if (c.get(lx, ly, lz) === AIR) c.set(lx, ly, lz, LEAVES)
+        }
+      }
+    }
+  }
+
+  // Top decor: a tree or a single lit-window lantern depending on flavor.
+  if (flavor > 0.55) {
+    placeTree(c, cellX, altitude + 1, cellZ)
+  } else {
+    // A small block-art monument: a lamp post + lit window on top.
+    c.set(cellX, altitude + 1, cellZ, LAMP_POST)
+    c.set(cellX, altitude + 2, cellZ, LAMP_POST)
+    const litPick = LIT_WINDOWS[Math.floor(flavor * 100) % LIT_WINDOWS.length]
+    c.set(cellX, altitude + 3, cellZ, litPick)
+  }
+
+  // Sprinkle flowers around the disc edge.
+  for (let lx = cellX - radius; lx <= cellX + radius; lx++) {
+    for (let lz = cellZ - radius; lz <= cellZ + radius; lz++) {
+      if (lx < 0 || lx >= CHUNK_SIZE || lz < 0 || lz >= CHUNK_SIZE) continue
+      const dx = lx - cellX
+      const dz = lz - cellZ
+      const r2 = dx * dx + dz * dz
+      if (r2 > radius * radius || r2 < (radius - 1) * (radius - 1)) continue
+      const fr = hash01(c.cx * 13 + lx, c.cz * 13 + lz, SEED ^ 0xD15C0)
+      if (fr > 0.7 && c.get(lx, altitude + 1, lz) === AIR) {
+        const pick = FLOWER_BLOCKS[Math.floor(fr * 1000) % FLOWER_BLOCKS.length]
+        c.set(lx, altitude + 1, lz, pick)
+      }
+    }
   }
 }
 
@@ -429,6 +585,9 @@ function generateChunk(c: Chunk) {
     }
     if (!blocked) placeBuilding(c, spec, groundY)
   }
+
+  // Pass 3: floating sky island (sometimes).
+  placeFloatingIsland(c)
 }
 
 function placeTree(c: Chunk, lx: number, ly: number, lz: number) {

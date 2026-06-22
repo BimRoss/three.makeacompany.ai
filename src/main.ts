@@ -116,6 +116,10 @@ if (touchState) {
 
 if (!touch) {
   window.addEventListener('keydown', (e) => {
+    if (e.code === 'KeyF' && !e.repeat) {
+      player.toggleFly()
+      return
+    }
     keys.add(e.code)
     if (e.code === 'Space') e.preventDefault()
   })

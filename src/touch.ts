@@ -14,6 +14,8 @@ interface TouchUI {
   knob: HTMLDivElement
   jump: HTMLDivElement
   run: HTMLDivElement
+  fly: HTMLDivElement
+  down: HTMLDivElement
 }
 
 function buildUI(): TouchUI {
@@ -23,6 +25,8 @@ function buildUI(): TouchUI {
     <div id="touch-joystick"><div id="touch-knob"></div></div>
     <div id="touch-jump">JUMP</div>
     <div id="touch-run">RUN</div>
+    <div id="touch-fly">FLY</div>
+    <div id="touch-down">DOWN</div>
   `
   document.body.appendChild(root)
 
@@ -39,17 +43,20 @@ function buildUI(): TouchUI {
       margin-left: -30px; margin-top: -30px; border-radius: 50%;
       background: rgba(0,0,0,0.7); transition: background 0.1s;
     }
-    #touch-jump, #touch-run {
-      position: absolute; right: 28px; width: 86px; height: 86px;
+    #touch-jump, #touch-run, #touch-fly, #touch-down {
+      position: absolute; width: 76px; height: 76px;
       border-radius: 50%; border: 2px solid rgba(0,0,0,0.55);
       background: rgba(255,255,255,0.55); pointer-events: auto;
       display: flex; align-items: center; justify-content: center;
-      font-family: ui-monospace, Menlo, monospace; font-size: 14px; font-weight: bold;
+      font-family: ui-monospace, Menlo, monospace; font-size: 13px; font-weight: bold;
       color: #111; user-select: none;
     }
-    #touch-jump { bottom: 28px; }
-    #touch-run  { bottom: 130px; }
-    #touch-jump:active, #touch-run:active { background: #FFD23F; }
+    #touch-jump { right: 28px; bottom: 28px; }
+    #touch-run  { right: 28px; bottom: 118px; }
+    #touch-fly  { right: 118px; bottom: 28px; }
+    #touch-down { right: 118px; bottom: 118px; }
+    #touch-jump:active, #touch-run:active, #touch-fly:active, #touch-down:active { background: #FFD23F; }
+    #touch-fly.on { background: #2EC4F1; color: #fff; }
     /* Hide pointer-lock overlay's cursor hint on touch. */
     body.touch #click-to-play .panel { font-size: 13px; }
   `
@@ -61,6 +68,8 @@ function buildUI(): TouchUI {
     knob: root.querySelector('#touch-knob') as HTMLDivElement,
     jump: root.querySelector('#touch-jump') as HTMLDivElement,
     run: root.querySelector('#touch-run') as HTMLDivElement,
+    fly: root.querySelector('#touch-fly') as HTMLDivElement,
+    down: root.querySelector('#touch-down') as HTMLDivElement,
   }
 }
 
@@ -151,6 +160,22 @@ export function installTouchControls(player: Player, canvas: HTMLCanvasElement, 
       ui.run.style.background = ''
     }
   }, { passive: false })
+
+  // Fly: toggles player.flying. While flying, JUMP doubles as "ascend" and DOWN descends.
+  ui.fly.addEventListener('touchstart', (e) => {
+    e.preventDefault()
+    player.toggleFly()
+    ui.fly.classList.toggle('on', player.flying)
+  }, { passive: false })
+
+  // Descend button (only meaningful while flying).
+  ui.down.addEventListener('touchstart', (e) => {
+    e.preventDefault()
+    keys.add('KeyC')
+  }, { passive: false })
+  const endDown = (e: TouchEvent) => { e.preventDefault(); keys.delete('KeyC') }
+  ui.down.addEventListener('touchend', endDown, { passive: false })
+  ui.down.addEventListener('touchcancel', endDown, { passive: false })
 
   // Look-drag: anywhere on the canvas that isn't a control.
   let lookId: number | null = null
