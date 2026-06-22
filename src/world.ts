@@ -12,9 +12,20 @@ export const FLOWER_RED = 7
 export const FLOWER_YELLOW = 8
 export const FLOWER_CYAN = 9
 export const FLOWER_PINK = 10
+export const CONCRETE_LIGHT = 11
+export const CONCRETE_DARK = 12
+export const GLASS_DARK = 13
+export const GLASS_LIT_YELLOW = 14
+export const GLASS_LIT_CYAN = 15
+export const GLASS_LIT_PINK = 16
+export const ROOF = 17
+export const ROAD = 18
+export const ROAD_LINE = 19
+export const LAMP_POST = 20
+export const LAMP_BULB = 21
 
 export const CHUNK_SIZE = 16
-export const CHUNK_HEIGHT = 80
+export const CHUNK_HEIGHT = 96
 export const SEED = 0xC0B838
 
 const SEA_LEVEL = 28
@@ -22,8 +33,11 @@ const BASE_HEIGHT = 30
 const HEIGHT_AMPLITUDE = 18
 const NOISE_SCALE = 0.018
 
+const CITY_RADIUS = 220
+const CITY_FALLOFF = 90
+
 // top, side, bottom (linear sRGB hex)
-// Monochrome palette — makeacompany.ai brand: white/black with color splashes via flowers.
+// Monochrome palette — makeacompany.ai brand: white/black with color splashes via flowers and lit windows.
 const COLORS: Record<number, [number, number, number]> = {
   [GRASS]:  [0xF4F4F4, 0xBDBDBD, 0x7A7A7A],
   [DIRT]:   [0x6E6E6E, 0x6E6E6E, 0x4A4A4A],
@@ -35,12 +49,32 @@ const COLORS: Record<number, [number, number, number]> = {
   [FLOWER_YELLOW]: [0xFFD23F, 0xFFD23F, 0xFFD23F],
   [FLOWER_CYAN]:   [0x2EC4F1, 0x2EC4F1, 0x2EC4F1],
   [FLOWER_PINK]:   [0xFF6FB3, 0xFF6FB3, 0xFF6FB3],
+  [CONCRETE_LIGHT]: [0xF2F2F2, 0xE6E6E6, 0xCFCFCF],
+  [CONCRETE_DARK]:  [0x1B1B1B, 0x141414, 0x0D0D0D],
+  [GLASS_DARK]:     [0x202428, 0x202428, 0x202428],
+  [GLASS_LIT_YELLOW]: [0xFFD23F, 0xFFD23F, 0xFFD23F],
+  [GLASS_LIT_CYAN]:   [0x2EC4F1, 0x2EC4F1, 0x2EC4F1],
+  [GLASS_LIT_PINK]:   [0xFF6FB3, 0xFF6FB3, 0xFF6FB3],
+  [ROOF]:    [0x0F0F0F, 0x161616, 0x0A0A0A],
+  [ROAD]:    [0x1A1A1A, 0x1A1A1A, 0x141414],
+  [ROAD_LINE]: [0xF4F4F4, 0xF4F4F4, 0xF4F4F4],
+  [LAMP_POST]: [0x111111, 0x111111, 0x111111],
+  [LAMP_BULB]: [0xFFE9A8, 0xFFE9A8, 0xFFE9A8],
 }
 
+const EMISSIVE: Set<number> = new Set([
+  GLASS_LIT_YELLOW, GLASS_LIT_CYAN, GLASS_LIT_PINK, LAMP_BULB,
+])
+
 const FLOWER_BLOCKS = [FLOWER_RED, FLOWER_YELLOW, FLOWER_CYAN, FLOWER_PINK]
+const LIT_WINDOWS = [GLASS_LIT_YELLOW, GLASS_LIT_CYAN, GLASS_LIT_PINK]
 
 function isFlower(b: number): boolean {
   return b >= FLOWER_RED && b <= FLOWER_PINK
+}
+
+function isTransparent(b: number): boolean {
+  return b === AIR || b === LEAVES || isFlower(b) || b === LAMP_POST || b === LAMP_BULB
 }
 
 export class Chunk {
@@ -80,7 +114,12 @@ export class World {
 
   constructor(scene: THREE.Scene) {
     this.scene = scene
-    this.material = new THREE.MeshLambertMaterial({ vertexColors: true })
+    this.material = new THREE.MeshLambertMaterial({
+      vertexColors: true,
+      // Use an emissive map driven by per-vertex emissive baked into color attribute alpha?
+      // Simpler approach: a small fragment chunk wins it via onBeforeCompile, see below.
+    })
+    patchEmissiveShader(this.material as THREE.MeshLambertMaterial)
   }
 
   key(cx: number, cz: number) {
@@ -114,7 +153,9 @@ export class World {
 
   isSolid(wx: number, wy: number, wz: number): boolean {
     const b = this.getBlock(wx, wy, wz)
-    return b !== AIR && b !== LEAVES && !isFlower(b)
+    if (b === AIR || b === LEAVES || isFlower(b)) return false
+    if (b === LAMP_BULB) return false
+    return true
   }
 
   buildMeshFor(cx: number, cz: number) {
@@ -135,6 +176,8 @@ export class World {
     const mesh = new THREE.Mesh(geom, this.material)
     mesh.position.set(c.cx * CHUNK_SIZE, 0, c.cz * CHUNK_SIZE)
     mesh.frustumCulled = true
+    mesh.castShadow = true
+    mesh.receiveShadow = true
     this.scene.add(mesh)
     c.mesh = mesh
     c.dirty = false
@@ -152,32 +195,216 @@ export class World {
   }
 }
 
+// Bake per-vertex emissive into the color attribute's third "alpha" slot would require a 4-channel
+// color attribute. Simpler: write emissive color into vertex color and add a per-vertex
+// "isEmissive" attribute (0 or 1). When 1, the fragment shader uses the diffuse color as emissive too.
+function patchEmissiveShader(mat: THREE.MeshLambertMaterial) {
+  mat.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', `#include <common>\nattribute float emissive01;\nvarying float vEmissive01;`)
+      .replace('#include <color_vertex>', `#include <color_vertex>\nvEmissive01 = emissive01;`)
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>\nvarying float vEmissive01;`)
+      .replace(
+        '#include <opaque_fragment>',
+        // Add emissive boost: when vEmissive01 == 1, add the diffuse vertex color as emissive light.
+        `#ifdef OPAQUE\ndiffuseColor.a = 1.0;\n#endif\n` +
+        `vec3 emissiveExtra = vColor * vEmissive01 * 1.6;\n` +
+        `gl_FragColor = vec4(outgoingLight + emissiveExtra, diffuseColor.a);\n`
+      )
+  }
+}
+
+function cityDensity(wx: number, wz: number): number {
+  const r = Math.hypot(wx, wz)
+  if (r < CITY_RADIUS - CITY_FALLOFF) return 1.0
+  if (r > CITY_RADIUS) return 0.0
+  const t = 1.0 - (r - (CITY_RADIUS - CITY_FALLOFF)) / CITY_FALLOFF
+  return Math.max(0, Math.min(1, t))
+}
+
+// Roads form a 32-unit grid (8 chunks would be too wide). Width = 3 blocks, asphalt + a line down the middle.
+const ROAD_GRID = 32
+const ROAD_WIDTH = 3
+
+function isRoadCell(wx: number, wz: number): boolean {
+  const half = Math.floor(ROAD_WIDTH / 2)
+  // road tiles on lines x % ROAD_GRID in [-half, +half], wrapped to handle negatives
+  const mx = ((wx % ROAD_GRID) + ROAD_GRID) % ROAD_GRID
+  const mz = ((wz % ROAD_GRID) + ROAD_GRID) % ROAD_GRID
+  return mx <= half || mx >= ROAD_GRID - half || mz <= half || mz >= ROAD_GRID - half
+}
+
+function isRoadLineCell(wx: number, wz: number): boolean {
+  const mx = ((wx % ROAD_GRID) + ROAD_GRID) % ROAD_GRID
+  const mz = ((wz % ROAD_GRID) + ROAD_GRID) % ROAD_GRID
+  // Center-line dashes in the middle of the road
+  const onXLine = mx === 0 && (mz % 4 === 0) && mz > ROAD_WIDTH && mz < ROAD_GRID - ROAD_WIDTH
+  const onZLine = mz === 0 && (mx % 4 === 0) && mx > ROAD_WIDTH && mx < ROAD_GRID - ROAD_WIDTH
+  return onXLine || onZLine
+}
+
+// Lamp posts at road intersection corners.
+function isLampCell(wx: number, wz: number): boolean {
+  const half = Math.floor(ROAD_WIDTH / 2)
+  const mx = ((wx % ROAD_GRID) + ROAD_GRID) % ROAD_GRID
+  const mz = ((wz % ROAD_GRID) + ROAD_GRID) % ROAD_GRID
+  const justOffX = mx === half + 1 || mx === ROAD_GRID - half - 1
+  const justOffZ = mz === half + 1 || mz === ROAD_GRID - half - 1
+  return justOffX && justOffZ
+}
+
+interface BuildingSpec {
+  cellX: number   // chunk-local x of NW corner
+  cellZ: number
+  width: number
+  depth: number
+  height: number
+  dark: boolean
+  litSeed: number
+}
+
+function buildingForChunk(c: Chunk): BuildingSpec | null {
+  const baseX = c.cx * CHUNK_SIZE
+  const baseZ = c.cz * CHUNK_SIZE
+  const center = cityDensity(baseX + CHUNK_SIZE / 2, baseZ + CHUNK_SIZE / 2)
+  if (center <= 0) return null
+
+  const roll = hash01(c.cx, c.cz, SEED ^ 0xB1D8)
+  // density: certain in core, sparse at edge
+  if (roll > 0.05 + 0.85 * center) return null
+
+  const w = 4 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0x77AA) * 5) // 4..8
+  const d = 4 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0x33BB) * 5)
+  // Height scales with city density — taller toward center.
+  const maxH = Math.floor(10 + center * 36)
+  const h = 8 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xEE12) * (maxH - 8))
+  // Pick a NW corner that fits, keeping clear of chunk edges to leave room for the street grid.
+  // Center the footprint, then nudge by a small deterministic offset.
+  const slackX = CHUNK_SIZE - w - 2
+  const slackZ = CHUNK_SIZE - d - 2
+  const offX = 1 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0x1234) * Math.max(1, slackX))
+  const offZ = 1 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0x5678) * Math.max(1, slackZ))
+  return {
+    cellX: offX,
+    cellZ: offZ,
+    width: w,
+    depth: d,
+    height: h,
+    dark: hash01(c.cx, c.cz, SEED ^ 0x0FF0) > 0.55,
+    litSeed: Math.floor(hash01(c.cx, c.cz, SEED ^ 0xABCD) * 0xFFFF),
+  }
+}
+
+function placeBuilding(c: Chunk, spec: BuildingSpec, groundY: number[][]) {
+  // Use median ground level under the footprint so we don't float on a hillside.
+  const samples: number[] = []
+  for (let lx = spec.cellX; lx < spec.cellX + spec.width; lx++) {
+    for (let lz = spec.cellZ; lz < spec.cellZ + spec.depth; lz++) {
+      samples.push(groundY[lx][lz])
+    }
+  }
+  samples.sort((a, b) => a - b)
+  const base = samples[Math.floor(samples.length / 2)]
+  if (base <= SEA_LEVEL + 1) return // no buildings on beaches
+
+  const wall = spec.dark ? CONCRETE_DARK : CONCRETE_LIGHT
+  const altWindow = spec.dark ? GLASS_LIT_YELLOW : GLASS_DARK
+  const top = base + spec.height
+
+  for (let ly = base + 1; ly <= top; ly++) {
+    for (let lx = spec.cellX; lx < spec.cellX + spec.width; lx++) {
+      for (let lz = spec.cellZ; lz < spec.cellZ + spec.depth; lz++) {
+        const isEdgeX = lx === spec.cellX || lx === spec.cellX + spec.width - 1
+        const isEdgeZ = lz === spec.cellZ || lz === spec.cellZ + spec.depth - 1
+        if (ly === top) {
+          c.set(lx, ly, lz, ROOF)
+        } else if (isEdgeX || isEdgeZ) {
+          // Window pattern: every other row, every other column on the surface.
+          const wallRow = (ly - base) % 2 === 0
+          const wallCol = ((lx + lz + spec.litSeed) % 2) === 0
+          if (wallRow && wallCol && ly > base + 2) {
+            // Lit or dark window: choose by seed + per-cell roll for color variety.
+            const lit = hash01(c.cx * 31 + lx, c.cz * 31 + lz, SEED ^ 0x9C1E) > 0.55
+            if (lit) {
+              const pick = LIT_WINDOWS[(spec.litSeed + lx + lz) % LIT_WINDOWS.length]
+              c.set(lx, ly, lz, pick)
+            } else {
+              c.set(lx, ly, lz, altWindow)
+            }
+          } else {
+            c.set(lx, ly, lz, wall)
+          }
+        } else {
+          // interior left hollow (we never see it) — leave AIR
+        }
+      }
+    }
+  }
+  // Rooftop lamp on tall towers — a single yellow bulb to suggest aircraft warning lights.
+  if (spec.height > 18) {
+    const cxLocal = spec.cellX + Math.floor(spec.width / 2)
+    const czLocal = spec.cellZ + Math.floor(spec.depth / 2)
+    c.set(cxLocal, top + 1, czLocal, LAMP_POST)
+    c.set(cxLocal, top + 2, czLocal, LAMP_BULB)
+  }
+}
+
 function generateChunk(c: Chunk) {
   const baseX = c.cx * CHUNK_SIZE
   const baseZ = c.cz * CHUNK_SIZE
+  // Pass 1: terrain + roads + lamps + flowers/trees in the countryside.
+  const groundY: number[][] = []
   for (let lx = 0; lx < CHUNK_SIZE; lx++) {
+    groundY.push([])
     for (let lz = 0; lz < CHUNK_SIZE; lz++) {
       const wx = baseX + lx
       const wz = baseZ + lz
       const n = fbm2D(wx * NOISE_SCALE, wz * NOISE_SCALE, SEED, 4)
-      const h = Math.floor(BASE_HEIGHT + (n - 0.5) * 2 * HEIGHT_AMPLITUDE)
+      let h = Math.floor(BASE_HEIGHT + (n - 0.5) * 2 * HEIGHT_AMPLITUDE)
+
+      // Inside the city footprint, flatten the terrain to a plaza level so streets aren't crooked.
+      const cd = cityDensity(wx, wz)
+      if (cd > 0) {
+        const plaza = SEA_LEVEL + 4
+        const blend = Math.min(1, cd * 1.6)
+        h = Math.round(h * (1 - blend) + plaza * blend)
+      }
+
       const top = Math.max(1, Math.min(CHUNK_HEIGHT - 1, h))
+      groundY[lx].push(top)
+
+      const road = cd > 0.05 && isRoadCell(wx, wz)
 
       for (let y = 0; y <= top; y++) {
         let block: number
         if (y === 0) block = STONE
         else if (y < top - 3) block = STONE
         else if (y < top) block = DIRT
-        else block = top <= SEA_LEVEL + 1 ? SAND : GRASS
+        else if (top <= SEA_LEVEL + 1) block = SAND
+        else if (road) block = isRoadLineCell(wx, wz) ? ROAD_LINE : ROAD
+        else block = GRASS
         c.set(lx, y, lz, block)
       }
-      // Trees: place a tree if grass top and roll passes.
+
+      if (road && cd > 0.05) {
+        // Lamp posts at intersection corners.
+        if (isLampCell(wx, wz)) {
+          c.set(lx, top + 1, lz, LAMP_POST)
+          c.set(lx, top + 2, lz, LAMP_POST)
+          c.set(lx, top + 3, lz, LAMP_BULB)
+        }
+        continue // no trees/flowers on roads
+      }
+
+      // Countryside / park decorations
       if (top > SEA_LEVEL + 1 && top < CHUNK_HEIGHT - 6) {
         const roll = hash01(wx, wz, SEED ^ 0xABCDEF)
-        if (roll > 0.985 && lx >= 2 && lx < CHUNK_SIZE - 2 && lz >= 2 && lz < CHUNK_SIZE - 2) {
+        // Suppress trees inside dense city footprints, allow on the fringe / outside.
+        const treeThresh = 0.985 + cd * 0.012
+        if (roll > treeThresh && lx >= 2 && lx < CHUNK_SIZE - 2 && lz >= 2 && lz < CHUNK_SIZE - 2) {
           placeTree(c, lx, top + 1, lz)
         } else {
-          // Flowers: rare colored splashes on grass.
           const flowerRoll = hash01(wx, wz, SEED ^ 0x4F10E2)
           if (flowerRoll > 0.94) {
             const pick = Math.floor(hash01(wx, wz, SEED ^ 0xC01032) * FLOWER_BLOCKS.length)
@@ -186,6 +413,21 @@ function generateChunk(c: Chunk) {
         }
       }
     }
+  }
+
+  // Pass 2: building (max one per chunk for now).
+  const spec = buildingForChunk(c)
+  if (spec) {
+    // Don't place a building over road cells — bail if any footprint cell is a road.
+    let blocked = false
+    for (let lx = spec.cellX; lx < spec.cellX + spec.width && !blocked; lx++) {
+      for (let lz = spec.cellZ; lz < spec.cellZ + spec.depth && !blocked; lz++) {
+        const wx = baseX + lx
+        const wz = baseZ + lz
+        if (cityDensity(wx, wz) > 0.05 && isRoadCell(wx, wz)) blocked = true
+      }
+    }
+    if (!blocked) placeBuilding(c, spec, groundY)
   }
 }
 
@@ -211,7 +453,6 @@ function placeTree(c: Chunk, lx: number, ly: number, lz: number) {
 }
 
 // 6 face directions: +x, -x, +y, -y, +z, -z
-// Each face has 4 corner offsets and a normal, vertices wound CCW from outside.
 const FACES: { dir: [number, number, number]; corners: [number, number, number][]; normal: [number, number, number]; faceType: 'top' | 'side' | 'bottom' }[] = [
   { dir: [1, 0, 0],  normal: [1, 0, 0],  faceType: 'side',
     corners: [[1, 0, 1], [1, 0, 0], [1, 1, 0], [1, 1, 1]] },
@@ -250,6 +491,7 @@ function buildChunkGeometry(world: World, c: Chunk): THREE.BufferGeometry {
   const positions: number[] = []
   const normals: number[] = []
   const colors: number[] = []
+  const emissive: number[] = []
   const indices: number[] = []
   let vert = 0
 
@@ -258,21 +500,27 @@ function buildChunkGeometry(world: World, c: Chunk): THREE.BufferGeometry {
       for (let lx = 0; lx < CHUNK_SIZE; lx++) {
         const block = c.get(lx, ly, lz)
         if (block === AIR) continue
+        // Lamp posts are rendered as thin pillar geometry rather than full cubes.
+        if (block === LAMP_POST) {
+          emitLampPost(positions, normals, colors, emissive, indices, lx, ly, lz, { count: vert })
+          vert = indices.length === 0 ? 0 : positions.length / 3
+          continue
+        }
         for (const f of FACES) {
           const nx = lx + f.dir[0]
           const ny = ly + f.dir[1]
           const nz = lz + f.dir[2]
           const nb = neighborBlock(world, c, nx, ny, nz)
-          // Cull face if neighbor is solid opaque.
-          if (nb !== AIR && nb !== LEAVES && !isFlower(nb)) continue
-          // Leaves don't cull against themselves on adjacent faces.
+          if (!isTransparent(nb)) continue
           if (nb === LEAVES && block === LEAVES) continue
 
           const col = colorFor(block, f.faceType)
+          const em = EMISSIVE.has(block) ? 1 : 0
           for (const [cx, cy, cz] of f.corners) {
             positions.push(lx + cx, ly + cy, lz + cz)
             normals.push(f.normal[0], f.normal[1], f.normal[2])
             colors.push(col[0], col[1], col[2])
+            emissive.push(em)
           }
           indices.push(vert, vert + 1, vert + 2, vert, vert + 2, vert + 3)
           vert += 4
@@ -285,7 +533,41 @@ function buildChunkGeometry(world: World, c: Chunk): THREE.BufferGeometry {
   geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
   geom.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3))
   geom.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3))
+  geom.setAttribute('emissive01', new THREE.Float32BufferAttribute(emissive, 1))
   geom.setIndex(indices)
   geom.computeBoundingSphere()
   return geom
+}
+
+// Lamp post as a slim 0.2-wide pillar centered in the cell.
+function emitLampPost(
+  positions: number[], normals: number[], colors: number[], emissive: number[], indices: number[],
+  lx: number, ly: number, lz: number, vc: { count: number },
+) {
+  const col = colorFor(LAMP_POST, 'side')
+  const r = 0.1
+  const cx = lx + 0.5
+  const cz = lz + 0.5
+  const x0 = cx - r, x1 = cx + r
+  const z0 = cz - r, z1 = cz + r
+  const y0 = ly, y1 = ly + 1
+  // Four side faces of the pillar; skip top/bottom (lamp above sits on top).
+  const pillarFaces: { corners: [number, number, number][]; normal: [number, number, number] }[] = [
+    { normal: [1, 0, 0],  corners: [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]] },
+    { normal: [-1, 0, 0], corners: [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]] },
+    { normal: [0, 0, 1],  corners: [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]] },
+    { normal: [0, 0, -1], corners: [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]] },
+  ]
+  let vert = vc.count
+  for (const f of pillarFaces) {
+    for (const [px, py, pz] of f.corners) {
+      positions.push(px, py, pz)
+      normals.push(f.normal[0], f.normal[1], f.normal[2])
+      colors.push(col[0], col[1], col[2])
+      emissive.push(0)
+    }
+    indices.push(vert, vert + 1, vert + 2, vert, vert + 2, vert + 3)
+    vert += 4
+  }
+  vc.count = vert
 }

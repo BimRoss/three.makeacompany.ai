@@ -148,6 +148,12 @@ export class NPCManager {
     const py = (surfaceY(world, px, pz) ?? 30) + 1
 
     g.position.set(px, py, pz)
+    g.traverse((o) => {
+      if ((o as THREE.Mesh).isMesh) {
+        (o as THREE.Mesh).castShadow = true
+        ;(o as THREE.Mesh).receiveShadow = true
+      }
+    })
     this.scene.add(g)
 
     return {

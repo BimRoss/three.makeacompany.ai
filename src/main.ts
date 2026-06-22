@@ -13,30 +13,52 @@ const container = document.getElementById('app') as HTMLDivElement
 const overlay = document.getElementById('click-to-play') as HTMLDivElement
 
 const scene = new THREE.Scene()
-scene.background = new THREE.Color(0xF7F7F7)
-scene.fog = new THREE.Fog(0xF7F7F7, RENDER_DISTANCE * CHUNK_SIZE * 0.55, RENDER_DISTANCE * CHUNK_SIZE * 1.15)
 
-const camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.1, 1000)
+const camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.1, 4000)
 
 const renderer = new THREE.WebGLRenderer({ antialias: true })
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
 renderer.setSize(window.innerWidth, window.innerHeight)
+renderer.shadowMap.enabled = true
+renderer.shadowMap.type = THREE.PCFSoftShadowMap
+renderer.toneMapping = THREE.ACESFilmicToneMapping
+renderer.toneMappingExposure = 1.05
+renderer.outputColorSpace = THREE.SRGBColorSpace
 container.appendChild(renderer.domElement)
-
-const sun = new THREE.DirectionalLight(0xffffff, 0.95)
-sun.position.set(0.7, 1, 0.4).normalize()
-scene.add(sun)
-scene.add(new THREE.AmbientLight(0xffffff, 0.7))
 
 const world = new World(scene)
 const player = new Player()
 
-// Seed initial chunks before spawning so the ground exists.
 world.getOrGenerateChunk(0, 0)
 player.spawn(world)
 
 const sky = new Sky(scene, player.position)
 sky.populate()
+const skyCfg = sky.config()
+
+// Soft horizon haze tied to sky color.
+scene.fog = new THREE.Fog(skyCfg.horizonColor, RENDER_DISTANCE * CHUNK_SIZE * 0.65, RENDER_DISTANCE * CHUNK_SIZE * 1.35)
+
+// Hemisphere fill: warm-sky over cool-ground for soft ambient that respects shape.
+const hemi = new THREE.HemisphereLight(0xDCE6F1, 0x3A3A3A, 0.55)
+scene.add(hemi)
+
+// Sun: a directional caster placed along the Sky's sun direction.
+const sun = new THREE.DirectionalLight(0xFFF1D0, 1.35)
+sun.position.copy(skyCfg.sunDirection).multiplyScalar(140)
+sun.castShadow = true
+sun.shadow.mapSize.set(2048, 2048)
+sun.shadow.bias = -0.0005
+sun.shadow.normalBias = 0.04
+const SHADOW_EXTENT = 90
+sun.shadow.camera.left = -SHADOW_EXTENT
+sun.shadow.camera.right = SHADOW_EXTENT
+sun.shadow.camera.top = SHADOW_EXTENT
+sun.shadow.camera.bottom = -SHADOW_EXTENT
+sun.shadow.camera.near = 1
+sun.shadow.camera.far = 400
+scene.add(sun)
+scene.add(sun.target)
 
 const npcs = new NPCManager(scene, player.position)
 npcs.spawn(world)
@@ -71,7 +93,6 @@ function refreshBuildQueue() {
     }
   }
   buildQueue.sort((a, b) => a.d - b.d)
-  // Unload chunks well outside render distance.
   const unloadDist = (RENDER_DISTANCE + 2)
   for (const c of [...world.chunks.values()]) {
     const dx = c.cx - pcx
@@ -179,6 +200,15 @@ function frame(now: number) {
   }
   player.applyToCamera(camera)
 
+  // Sun moves with the player so the shadow camera stays aimed at the active scene.
+  sun.position.set(
+    player.position.x + skyCfg.sunDirection.x * 140,
+    player.position.y + skyCfg.sunDirection.y * 140,
+    player.position.z + skyCfg.sunDirection.z * 140,
+  )
+  sun.target.position.set(player.position.x, player.position.y, player.position.z)
+  sun.target.updateMatrixWorld()
+
   const pcx = Math.floor(player.position.x / CHUNK_SIZE)
   const pcz = Math.floor(player.position.z / CHUNK_SIZE)
   if (pcx !== lastPlayerChunkX || pcz !== lastPlayerChunkZ || now - lastChunkRefresh > 500) {
@@ -195,7 +225,6 @@ function frame(now: number) {
     built++
   }
 
-  // Recover from falling out of the world.
   if (player.position.y < -10) {
     player.spawn(world)
   }

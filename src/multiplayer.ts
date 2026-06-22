@@ -110,6 +110,12 @@ export class Multiplayer {
   private addPeer(info: PeerInfo) {
     if (this.peers.has(info.id)) return
     const { group, body } = buildPeerMesh(info.name, info.color)
+    group.traverse((o) => {
+      if ((o as THREE.Mesh).isMesh) {
+        (o as THREE.Mesh).castShadow = true
+        ;(o as THREE.Mesh).receiveShadow = true
+      }
+    })
     // Slight offset so peers don't stack on the local player before their first state arrives.
     const angle = (parseInt(info.id.slice(0, 4), 16) || 0) / 0xFFFF * Math.PI * 2
     const r = 2.5
