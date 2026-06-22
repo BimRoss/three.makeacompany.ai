@@ -1,0 +1,19 @@
+name = "three-multiplayer"
+main = "src/worker.ts"
+compatibility_date = "2026-06-01"
+account_id = "3a88eab50b31af015b505603bcf87e55"
+
+# CORS: allow the three.makeacompany.ai client to upgrade to a WebSocket.
+[vars]
+ALLOWED_ORIGIN = "https://three.makeacompany.ai"
+
+# Durable Object: one instance per room.
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "GameRoom"
+
+# DO migration — required when introducing a new DO class.
+# Using new_sqlite_classes (free-tier-compatible SQLite-backed DO).
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["GameRoom"]

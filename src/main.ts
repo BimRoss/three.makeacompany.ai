@@ -4,6 +4,7 @@ import { Player } from './player'
 import { Sky } from './sky'
 import { NPCManager } from './npcs'
 import { isTouchDevice, installTouchControls } from './touch'
+import { Multiplayer } from './multiplayer'
 
 const RENDER_DISTANCE = 6 // chunks in each direction
 const CHUNKS_PER_FRAME = 2 // amortise chunk build cost
@@ -39,6 +40,12 @@ sky.populate()
 
 const npcs = new NPCManager(scene, player.position)
 npcs.spawn(world)
+
+const params = new URLSearchParams(window.location.search)
+const room = params.get('room') ?? 'lobby'
+const guestName = (params.get('name') ?? `guest-${Math.floor(Math.random() * 9999)}`).slice(0, 24)
+const multiplayer = new Multiplayer(scene, player, guestName)
+multiplayer.connect(room)
 
 const buildQueue: { cx: number; cz: number; d: number }[] = []
 function refreshBuildQueue() {
@@ -148,11 +155,12 @@ function frame(now: number) {
 
   sky.update(dt, now)
   npcs.update(dt, world)
+  multiplayer.update(dt, now)
 
   renderer.render(scene, camera)
 
   if (hudPos) {
-    hudPos.textContent = `xyz ${player.position.x.toFixed(1)} ${player.position.y.toFixed(1)} ${player.position.z.toFixed(1)}`
+    hudPos.textContent = `xyz ${player.position.x.toFixed(1)} ${player.position.y.toFixed(1)} ${player.position.z.toFixed(1)} · ${multiplayer.hudLabel()}`
   }
 
   requestAnimationFrame(frame)
