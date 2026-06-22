@@ -1,6 +1,8 @@
 import * as THREE from 'three'
 import { World, CHUNK_SIZE } from './world'
 import { Player } from './player'
+import { Sky } from './sky'
+import { NPCManager } from './npcs'
 
 const RENDER_DISTANCE = 6 // chunks in each direction
 const CHUNKS_PER_FRAME = 2 // amortise chunk build cost
@@ -9,8 +11,8 @@ const container = document.getElementById('app') as HTMLDivElement
 const overlay = document.getElementById('click-to-play') as HTMLDivElement
 
 const scene = new THREE.Scene()
-scene.background = new THREE.Color(0x9ad0ff)
-scene.fog = new THREE.Fog(0x9ad0ff, RENDER_DISTANCE * CHUNK_SIZE * 0.55, RENDER_DISTANCE * CHUNK_SIZE * 1.05)
+scene.background = new THREE.Color(0xF7F7F7)
+scene.fog = new THREE.Fog(0xF7F7F7, RENDER_DISTANCE * CHUNK_SIZE * 0.55, RENDER_DISTANCE * CHUNK_SIZE * 1.15)
 
 const camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.1, 1000)
 
@@ -19,10 +21,10 @@ renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
 renderer.setSize(window.innerWidth, window.innerHeight)
 container.appendChild(renderer.domElement)
 
-const sun = new THREE.DirectionalLight(0xffffff, 1.0)
+const sun = new THREE.DirectionalLight(0xffffff, 0.95)
 sun.position.set(0.7, 1, 0.4).normalize()
 scene.add(sun)
-scene.add(new THREE.AmbientLight(0xb6cdf4, 0.55))
+scene.add(new THREE.AmbientLight(0xffffff, 0.7))
 
 const world = new World(scene)
 const player = new Player()
@@ -30,6 +32,12 @@ const player = new Player()
 // Seed initial chunks before spawning so the ground exists.
 world.getOrGenerateChunk(0, 0)
 player.spawn(world)
+
+const sky = new Sky(scene, player.position)
+sky.populate()
+
+const npcs = new NPCManager(scene, player.position)
+npcs.spawn(world)
 
 const buildQueue: { cx: number; cz: number; d: number }[] = []
 function refreshBuildQueue() {
@@ -126,6 +134,9 @@ function frame(now: number) {
   if (player.position.y < -10) {
     player.spawn(world)
   }
+
+  sky.update(dt, now)
+  npcs.update(dt, world)
 
   renderer.render(scene, camera)
 

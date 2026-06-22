@@ -3,13 +3,13 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>three — blockworld</title>
+    <title>three.makeacompany.ai</title>
     <style>
-      html, body { margin: 0; padding: 0; height: 100%; background: #9ad0ff; color: #fff; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow: hidden; }
+      html, body { margin: 0; padding: 0; height: 100%; background: #F7F7F7; color: #111; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow: hidden; }
       #app { position: fixed; inset: 0; }
       #hud {
         position: fixed; top: 12px; left: 12px; font-size: 12px; line-height: 1.4;
-        pointer-events: none; color: #000; text-shadow: 0 1px 0 rgba(255,255,255,0.4);
+        pointer-events: none; color: #111; text-shadow: 0 1px 0 rgba(255,255,255,0.6);
       }
       #crosshair {
         position: fixed; left: 50%; top: 50%; width: 10px; height: 10px;
@@ -22,24 +22,25 @@
       #crosshair::after  { left: 0; top: 4px; width: 10px; height: 2px; }
       #click-to-play {
         position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
-        background: rgba(0,0,0,0.55); color: #fff; font-size: 14px; letter-spacing: 0.05em;
+        background: rgba(247,247,247,0.92); color: #111; font-size: 14px; letter-spacing: 0.05em;
         cursor: pointer; user-select: none;
       }
       #click-to-play.hidden { display: none; }
-      #click-to-play .panel { border: 1px solid #fff; padding: 18px 24px; text-align: center; line-height: 1.6; }
+      #click-to-play .panel { border: 1px solid #111; padding: 18px 24px; text-align: center; line-height: 1.6; background: #fff; }
       #click-to-play .panel b { display: block; font-size: 16px; margin-bottom: 8px; }
+      #click-to-play .panel .accent { color: #E63946; }
     </style>
   </head>
   <body>
     <div id="app"></div>
     <div id="hud">
-      three.makeacompany.ai · blockworld v0.2.0<br/>
+      three.makeacompany.ai · blockworld v0.3.0<br/>
       <span id="hud-pos">xyz 0 0 0</span>
     </div>
     <div id="crosshair"></div>
     <div id="click-to-play">
       <div class="panel">
-        <b>click to play</b>
+        <b>three<span class="accent">.</span>makeacompany<span class="accent">.</span>ai</b>
         WASD walk · space jump · shift run · mouse look · esc release
       </div>
     </div>

@@ -8,6 +8,10 @@ export const STONE = 3
 export const SAND = 4
 export const WOOD = 5
 export const LEAVES = 6
+export const FLOWER_RED = 7
+export const FLOWER_YELLOW = 8
+export const FLOWER_CYAN = 9
+export const FLOWER_PINK = 10
 
 export const CHUNK_SIZE = 16
 export const CHUNK_HEIGHT = 80
@@ -19,13 +23,24 @@ const HEIGHT_AMPLITUDE = 18
 const NOISE_SCALE = 0.018
 
 // top, side, bottom (linear sRGB hex)
+// Monochrome palette — makeacompany.ai brand: white/black with color splashes via flowers.
 const COLORS: Record<number, [number, number, number]> = {
-  [GRASS]:  [0x7BC23A, 0x8B6B3E, 0x6E5230],
-  [DIRT]:   [0x8B6B3E, 0x8B6B3E, 0x6E5230],
-  [STONE]:  [0x8a8a8a, 0x7C7C7C, 0x6e6e6e],
-  [SAND]:   [0xE4D5A1, 0xD9C78F, 0xC9B77F],
-  [WOOD]:   [0x6e4a25, 0x4a361f, 0x6e4a25],
-  [LEAVES]: [0x3E8C3A, 0x357A32, 0x2c6829],
+  [GRASS]:  [0xF4F4F4, 0xBDBDBD, 0x7A7A7A],
+  [DIRT]:   [0x6E6E6E, 0x6E6E6E, 0x4A4A4A],
+  [STONE]:  [0x3A3A3A, 0x2E2E2E, 0x1F1F1F],
+  [SAND]:   [0xEDE6D6, 0xDDD3BC, 0xC7BC9F],
+  [WOOD]:   [0x111111, 0x1C1C1C, 0x111111],
+  [LEAVES]: [0xE8E8E8, 0xD0D0D0, 0xBABABA],
+  [FLOWER_RED]:    [0xE63946, 0xE63946, 0xE63946],
+  [FLOWER_YELLOW]: [0xFFD23F, 0xFFD23F, 0xFFD23F],
+  [FLOWER_CYAN]:   [0x2EC4F1, 0x2EC4F1, 0x2EC4F1],
+  [FLOWER_PINK]:   [0xFF6FB3, 0xFF6FB3, 0xFF6FB3],
+}
+
+const FLOWER_BLOCKS = [FLOWER_RED, FLOWER_YELLOW, FLOWER_CYAN, FLOWER_PINK]
+
+function isFlower(b: number): boolean {
+  return b >= FLOWER_RED && b <= FLOWER_PINK
 }
 
 export class Chunk {
@@ -99,7 +114,7 @@ export class World {
 
   isSolid(wx: number, wy: number, wz: number): boolean {
     const b = this.getBlock(wx, wy, wz)
-    return b !== AIR && b !== LEAVES
+    return b !== AIR && b !== LEAVES && !isFlower(b)
   }
 
   buildMeshFor(cx: number, cz: number) {
@@ -161,6 +176,13 @@ function generateChunk(c: Chunk) {
         const roll = hash01(wx, wz, SEED ^ 0xABCDEF)
         if (roll > 0.985 && lx >= 2 && lx < CHUNK_SIZE - 2 && lz >= 2 && lz < CHUNK_SIZE - 2) {
           placeTree(c, lx, top + 1, lz)
+        } else {
+          // Flowers: rare colored splashes on grass.
+          const flowerRoll = hash01(wx, wz, SEED ^ 0x4F10E2)
+          if (flowerRoll > 0.94) {
+            const pick = Math.floor(hash01(wx, wz, SEED ^ 0xC01032) * FLOWER_BLOCKS.length)
+            c.set(lx, top + 1, lz, FLOWER_BLOCKS[Math.min(pick, FLOWER_BLOCKS.length - 1)])
+          }
         }
       }
     }
@@ -242,7 +264,7 @@ function buildChunkGeometry(world: World, c: Chunk): THREE.BufferGeometry {
           const nz = lz + f.dir[2]
           const nb = neighborBlock(world, c, nx, ny, nz)
           // Cull face if neighbor is solid opaque.
-          if (nb !== AIR && nb !== LEAVES) continue
+          if (nb !== AIR && nb !== LEAVES && !isFlower(nb)) continue
           // Leaves don't cull against themselves on adjacent faces.
           if (nb === LEAVES && block === LEAVES) continue
 
