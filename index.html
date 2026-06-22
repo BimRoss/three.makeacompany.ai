@@ -13,6 +13,18 @@
         position: fixed; top: 12px; left: 12px; font-size: 12px; line-height: 1.4;
         pointer-events: none; color: #111; text-shadow: 0 1px 0 rgba(255,255,255,0.6);
       }
+      #hud-room {
+        position: fixed; top: 12px; right: 12px; font-size: 12px; line-height: 1.4;
+        color: #111; text-shadow: 0 1px 0 rgba(255,255,255,0.6); text-align: right;
+        max-width: 220px;
+      }
+      #hud-share {
+        pointer-events: auto; cursor: pointer; display: inline-block;
+        background: rgba(255,255,255,0.7); border: 1px solid #111; padding: 4px 8px;
+        font-family: inherit; font-size: 12px; color: #111; user-select: none;
+      }
+      #hud-share:active { background: #FFD23F; }
+      #hud-peers { margin-top: 6px; font-size: 11px; color: #444; }
       #crosshair {
         position: fixed; left: 50%; top: 50%; width: 10px; height: 10px;
         transform: translate(-50%, -50%); pointer-events: none;
@@ -38,8 +50,13 @@
   <body>
     <div id="app"></div>
     <div id="hud">
-      three.makeacompany.ai · blockworld v0.5.0<br/>
+      three.makeacompany.ai · blockworld v0.6.0<br/>
       <span id="hud-pos">xyz 0 0 0</span>
+    </div>
+    <div id="hud-room">
+      <span id="hud-room-label">room: lobby</span><br/>
+      <button id="hud-share" type="button">share room link</button>
+      <div id="hud-peers"></div>
     </div>
     <div id="crosshair"></div>
     <div id="click-to-play">

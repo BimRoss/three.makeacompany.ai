@@ -110,17 +110,23 @@ export class Multiplayer {
   private addPeer(info: PeerInfo) {
     if (this.peers.has(info.id)) return
     const { group, body } = buildPeerMesh(info.name, info.color)
-    group.position.copy(this.player.position)
+    // Slight offset so peers don't stack on the local player before their first state arrives.
+    const angle = (parseInt(info.id.slice(0, 4), 16) || 0) / 0xFFFF * Math.PI * 2
+    const r = 2.5
+    const sx = this.player.position.x + Math.cos(angle) * r
+    const sz = this.player.position.z + Math.sin(angle) * r
+    const sy = this.player.position.y
+    group.position.set(sx, sy, sz)
     this.scene.add(group)
     this.peers.set(info.id, {
       info,
       group,
       body,
-      target: { x: this.player.position.x, y: this.player.position.y, z: this.player.position.z, yaw: 0, pitch: 0 },
-      smoothed: { x: this.player.position.x, y: this.player.position.y, z: this.player.position.z, yaw: 0 },
+      target: { x: sx, y: sy, z: sz, yaw: 0, pitch: 0 },
+      smoothed: { x: sx, y: sy, z: sz, yaw: 0 },
       walkPhase: 0,
-      prevX: this.player.position.x,
-      prevZ: this.player.position.z,
+      prevX: sx,
+      prevZ: sz,
     })
   }
 
@@ -176,6 +182,10 @@ export class Multiplayer {
       case 'closed': return 'mp: offline'
       case 'connected': return `mp: ${n + 1} player${n === 0 ? '' : 's'}`
     }
+  }
+
+  peerNames(): string[] {
+    return [...this.peers.values()].map((p) => p.info.name)
   }
 }
 

@@ -43,8 +43,13 @@ npcs.spawn(world)
 
 const params = new URLSearchParams(window.location.search)
 const room = params.get('room') ?? 'lobby'
-const guestName = (params.get('name') ?? `guest-${Math.floor(Math.random() * 9999)}`).slice(0, 24)
-const multiplayer = new Multiplayer(scene, player, guestName)
+const STORED_NAME_KEY = 'three-mac.name'
+const urlName = params.get('name')
+const storedName = (() => { try { return localStorage.getItem(STORED_NAME_KEY) } catch { return null } })()
+const playerName = (urlName ?? storedName ?? `guest-${Math.floor(Math.random() * 9999)}`).slice(0, 24)
+if (urlName) { try { localStorage.setItem(STORED_NAME_KEY, playerName) } catch { /* ignore */ } }
+else if (!storedName) { try { localStorage.setItem(STORED_NAME_KEY, playerName) } catch { /* ignore */ } }
+const multiplayer = new Multiplayer(scene, player, playerName)
 multiplayer.connect(room)
 
 const buildQueue: { cx: number; cz: number; d: number }[] = []
@@ -116,6 +121,48 @@ window.addEventListener('resize', () => {
 })
 
 const hudPos = document.getElementById('hud-pos') as HTMLSpanElement | null
+const hudRoomLabel = document.getElementById('hud-room-label') as HTMLSpanElement | null
+const hudPeers = document.getElementById('hud-peers') as HTMLDivElement | null
+const hudShare = document.getElementById('hud-share') as HTMLButtonElement | null
+
+if (hudRoomLabel) hudRoomLabel.textContent = `room: ${room} · you: ${playerName}`
+
+if (hudShare) {
+  hudShare.addEventListener('click', async () => {
+    const url = new URL(window.location.href)
+    url.searchParams.set('room', room)
+    url.searchParams.delete('name')
+    const link = url.toString()
+    const original = hudShare.textContent
+    let ok = false
+    try {
+      await navigator.clipboard.writeText(link)
+      ok = true
+    } catch {
+      const ta = document.createElement('textarea')
+      ta.value = link
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      try { ok = document.execCommand('copy') } catch { /* ignore */ }
+      document.body.removeChild(ta)
+    }
+    hudShare.textContent = ok ? 'copied!' : 'copy failed'
+    window.setTimeout(() => { hudShare.textContent = original ?? 'share room link' }, 1400)
+  })
+}
+
+let lastPeerList = ''
+function refreshPeerList() {
+  if (!hudPeers) return
+  const names = multiplayer.peerNames()
+  const list = names.length === 0 ? '' : names.map((n) => `· ${n}`).join('<br/>')
+  if (list !== lastPeerList) {
+    hudPeers.innerHTML = list
+    lastPeerList = list
+  }
+}
 
 let last = performance.now()
 let lastChunkRefresh = 0
@@ -162,6 +209,7 @@ function frame(now: number) {
   if (hudPos) {
     hudPos.textContent = `xyz ${player.position.x.toFixed(1)} ${player.position.y.toFixed(1)} ${player.position.z.toFixed(1)} · ${multiplayer.hudLabel()}`
   }
+  refreshPeerList()
 
   requestAnimationFrame(frame)
 }
