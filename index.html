@@ -2,7 +2,9 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
     <title>three.makeacompany.ai</title>
     <style>
       html, body { margin: 0; padding: 0; height: 100%; background: #F7F7F7; color: #111; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow: hidden; }
@@ -29,19 +31,22 @@
       #click-to-play .panel { border: 1px solid #111; padding: 18px 24px; text-align: center; line-height: 1.6; background: #fff; }
       #click-to-play .panel b { display: block; font-size: 16px; margin-bottom: 8px; }
       #click-to-play .panel .accent { color: #E63946; }
+      body.touch #click-to-play .desk { display: none; }
+      body:not(.touch) #click-to-play .mob { display: none; }
     </style>
   </head>
   <body>
     <div id="app"></div>
     <div id="hud">
-      three.makeacompany.ai · blockworld v0.3.0<br/>
+      three.makeacompany.ai · blockworld v0.4.0<br/>
       <span id="hud-pos">xyz 0 0 0</span>
     </div>
     <div id="crosshair"></div>
     <div id="click-to-play">
       <div class="panel">
         <b>three<span class="accent">.</span>makeacompany<span class="accent">.</span>ai</b>
-        WASD walk · space jump · shift run · mouse look · esc release
+        <span class="desk">WASD walk · space jump · shift run · mouse look · esc release</span>
+        <span class="mob">tap to play · left joystick walks · drag right side to look · JUMP / RUN buttons</span>
       </div>
     </div>
     <script type="module" src="/src/main.ts"></script>

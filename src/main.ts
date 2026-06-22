@@ -3,6 +3,7 @@ import { World, CHUNK_SIZE } from './world'
 import { Player } from './player'
 import { Sky } from './sky'
 import { NPCManager } from './npcs'
+import { isTouchDevice, installTouchControls } from './touch'
 
 const RENDER_DISTANCE = 6 // chunks in each direction
 const CHUNKS_PER_FRAME = 2 // amortise chunk build cost
@@ -70,27 +71,36 @@ function refreshBuildQueue() {
 }
 refreshBuildQueue()
 
-const keys = new Set<string>()
-window.addEventListener('keydown', (e) => {
-  keys.add(e.code)
-  if (e.code === 'Space') e.preventDefault()
-})
-window.addEventListener('keyup', (e) => keys.delete(e.code))
-window.addEventListener('blur', () => keys.clear())
-
-let pointerLocked = false
 const canvas = renderer.domElement
-overlay.addEventListener('click', () => canvas.requestPointerLock())
-canvas.addEventListener('click', () => { if (!pointerLocked) canvas.requestPointerLock() })
-document.addEventListener('pointerlockchange', () => {
-  pointerLocked = document.pointerLockElement === canvas
-  overlay.classList.toggle('hidden', pointerLocked)
-})
+const touch = isTouchDevice()
 
-document.addEventListener('mousemove', (e) => {
-  if (!pointerLocked) return
-  player.applyMouse(e.movementX, e.movementY)
-})
+let keys = new Set<string>()
+const input = { active: false }
+const touchState = touch ? installTouchControls(player, canvas, overlay) : null
+if (touchState) {
+  keys = touchState.keys
+}
+
+if (!touch) {
+  window.addEventListener('keydown', (e) => {
+    keys.add(e.code)
+    if (e.code === 'Space') e.preventDefault()
+  })
+  window.addEventListener('keyup', (e) => keys.delete(e.code))
+  window.addEventListener('blur', () => keys.clear())
+
+  overlay.addEventListener('click', () => canvas.requestPointerLock())
+  canvas.addEventListener('click', () => { if (!input.active) canvas.requestPointerLock() })
+  document.addEventListener('pointerlockchange', () => {
+    input.active = document.pointerLockElement === canvas
+    overlay.classList.toggle('hidden', input.active)
+  })
+
+  document.addEventListener('mousemove', (e) => {
+    if (!input.active) return
+    player.applyMouse(e.movementX, e.movementY)
+  })
+}
 
 window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / window.innerHeight
@@ -109,7 +119,8 @@ function frame(now: number) {
   const dt = Math.min(0.05, (now - last) / 1000)
   last = now
 
-  if (pointerLocked) {
+  const active = touchState ? touchState.active : input.active
+  if (active) {
     player.update(dt, keys, world)
   }
   player.applyToCamera(camera)
