@@ -3,28 +3,44 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>three — open world on a sphere</title>
+    <title>three — blockworld</title>
     <style>
-      html, body { margin: 0; padding: 0; height: 100%; background: #000; color: #fff; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow: hidden; }
+      html, body { margin: 0; padding: 0; height: 100%; background: #9ad0ff; color: #fff; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow: hidden; }
       #app { position: fixed; inset: 0; }
-      #hud { position: fixed; top: 12px; left: 12px; font-size: 12px; line-height: 1.4; pointer-events: none; mix-blend-mode: difference; }
+      #hud {
+        position: fixed; top: 12px; left: 12px; font-size: 12px; line-height: 1.4;
+        pointer-events: none; color: #000; text-shadow: 0 1px 0 rgba(255,255,255,0.4);
+      }
+      #crosshair {
+        position: fixed; left: 50%; top: 50%; width: 10px; height: 10px;
+        transform: translate(-50%, -50%); pointer-events: none;
+      }
+      #crosshair::before, #crosshair::after {
+        content: ''; position: absolute; background: rgba(0,0,0,0.7);
+      }
+      #crosshair::before { left: 4px; top: 0; width: 2px; height: 10px; }
+      #crosshair::after  { left: 0; top: 4px; width: 10px; height: 2px; }
       #click-to-play {
         position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
-        background: rgba(0,0,0,0.6); color: #fff; font-size: 14px; letter-spacing: 0.05em;
+        background: rgba(0,0,0,0.55); color: #fff; font-size: 14px; letter-spacing: 0.05em;
         cursor: pointer; user-select: none;
       }
       #click-to-play.hidden { display: none; }
-      #click-to-play .panel { border: 1px solid #fff; padding: 18px 24px; text-align: center; }
+      #click-to-play .panel { border: 1px solid #fff; padding: 18px 24px; text-align: center; line-height: 1.6; }
       #click-to-play .panel b { display: block; font-size: 16px; margin-bottom: 8px; }
     </style>
   </head>
   <body>
     <div id="app"></div>
-    <div id="hud">three.makeacompany.ai · v0.1.0</div>
+    <div id="hud">
+      three.makeacompany.ai · blockworld v0.2.0<br/>
+      <span id="hud-pos">xyz 0 0 0</span>
+    </div>
+    <div id="crosshair"></div>
     <div id="click-to-play">
       <div class="panel">
         <b>click to play</b>
-        WASD to walk · mouse to look · shift to run · esc to release
+        WASD walk · space jump · shift run · mouse look · esc release
       </div>
     </div>
     <script type="module" src="/src/main.ts"></script>
