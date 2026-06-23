@@ -193,6 +193,12 @@ export class Multiplayer {
   peerNames(): string[] {
     return [...this.peers.values()].map((p) => p.info.name)
   }
+
+  collectPeerPositions(out: THREE.Vector3[]) {
+    for (const p of this.peers.values()) {
+      out.push(new THREE.Vector3(p.smoothed.x, p.smoothed.y, p.smoothed.z))
+    }
+  }
 }
 
 function buildPeerMesh(name: string, color: number): { group: THREE.Group; body: { armL: THREE.Mesh; armR: THREE.Mesh; legL: THREE.Mesh; legR: THREE.Mesh } } {

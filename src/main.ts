@@ -5,6 +5,7 @@ import { Sky } from './sky'
 import { NPCManager } from './npcs'
 import { isTouchDevice, installTouchControls } from './touch'
 import { Multiplayer } from './multiplayer'
+import { Projectiles } from './projectiles'
 
 const RENDER_DISTANCE = 6 // chunks in each direction
 const CHUNKS_PER_FRAME = 2 // amortise chunk build cost
@@ -107,9 +108,27 @@ refreshBuildQueue()
 const canvas = renderer.domElement
 const touch = isTouchDevice()
 
+const projectiles = new Projectiles(scene)
+let lastFireAt = 0
+const FIRE_COOLDOWN_MS = 140
+function tryFire() {
+  const now = performance.now()
+  if (now - lastFireAt < FIRE_COOLDOWN_MS) return
+  lastFireAt = now
+  const cp = Math.cos(player.pitch)
+  const dir = new THREE.Vector3(
+    -Math.sin(player.yaw) * cp,
+    Math.sin(player.pitch),
+    -Math.cos(player.yaw) * cp,
+  )
+  const origin = new THREE.Vector3(player.position.x, player.position.y + 1.5, player.position.z)
+    .addScaledVector(dir, 0.8)
+  projectiles.fire(origin, dir, now)
+}
+
 let keys = new Set<string>()
 const input = { active: false }
-const touchState = touch ? installTouchControls(player, canvas, overlay) : null
+const touchState = touch ? installTouchControls(player, canvas, overlay, { onFire: tryFire }) : null
 if (touchState) {
   keys = touchState.keys
 }
@@ -136,6 +155,11 @@ if (!touch) {
   document.addEventListener('mousemove', (e) => {
     if (!input.active) return
     player.applyMouse(e.movementX, e.movementY)
+  })
+
+  canvas.addEventListener('mousedown', (e) => {
+    if (e.button !== 0 || !input.active) return
+    tryFire()
   })
 }
 
@@ -191,8 +215,10 @@ function refreshPeerList() {
 
 let last = performance.now()
 let lastChunkRefresh = 0
+let lastRegenAt = 0
 let lastPlayerChunkX = NaN
 let lastPlayerChunkZ = NaN
+const regenPositions: THREE.Vector3[] = []
 
 function frame(now: number) {
   const dt = Math.min(0.05, (now - last) / 1000)
@@ -236,6 +262,15 @@ function frame(now: number) {
   sky.update(dt, now)
   npcs.update(dt, world)
   multiplayer.update(dt, now)
+  projectiles.update(dt, now, world)
+
+  if (now - lastRegenAt > 1500) {
+    regenPositions.length = 0
+    regenPositions.push(player.position)
+    multiplayer.collectPeerPositions(regenPositions)
+    world.tickRegen(now, regenPositions)
+    lastRegenAt = now
+  }
 
   renderer.render(scene, camera)
 

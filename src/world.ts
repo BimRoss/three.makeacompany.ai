@@ -107,10 +107,22 @@ export class Chunk {
   }
 }
 
+interface Scar {
+  wx: number
+  wy: number
+  wz: number
+  originalBlock: number
+  destroyedAt: number
+}
+
+const REGEN_DELAY_MS = 25000
+const REGEN_MAX_PER_TICK = 16
+
 export class World {
   chunks = new Map<string, Chunk>()
   scene: THREE.Scene
   material: THREE.Material
+  scars: Scar[] = []
 
   constructor(scene: THREE.Scene) {
     this.scene = scene
@@ -120,6 +132,102 @@ export class World {
       // Simpler approach: a small fragment chunk wins it via onBeforeCompile, see below.
     })
     patchEmissiveShader(this.material as THREE.MeshLambertMaterial)
+  }
+
+  // RGB triplet (0..1) for the top face of a block — used to color blast debris.
+  topColorOf(block: number): [number, number, number] | null {
+    const cols = COLORS[block]
+    if (!cols) return null
+    const hex = cols[0]
+    return [((hex >> 16) & 0xff) / 255, ((hex >> 8) & 0xff) / 255, (hex & 0xff) / 255]
+  }
+
+  applyBlast(hit: THREE.Vector3, radius: number, now: number): [number, number, number][] {
+    const minX = Math.floor(hit.x - radius)
+    const maxX = Math.floor(hit.x + radius)
+    const minY = Math.max(0, Math.floor(hit.y - radius))
+    const maxY = Math.min(CHUNK_HEIGHT - 1, Math.floor(hit.y + radius))
+    const minZ = Math.floor(hit.z - radius)
+    const maxZ = Math.floor(hit.z + radius)
+    const r2 = radius * radius
+    const colors: [number, number, number][] = []
+    const dirty = new Set<string>()
+    for (let y = minY; y <= maxY; y++) {
+      for (let z = minZ; z <= maxZ; z++) {
+        for (let x = minX; x <= maxX; x++) {
+          const dx = x + 0.5 - hit.x
+          const dy = y + 0.5 - hit.y
+          const dz = z + 0.5 - hit.z
+          if (dx * dx + dy * dy + dz * dz > r2) continue
+          const block = this.getBlock(x, y, z)
+          if (block === AIR) continue
+          const col = this.topColorOf(block)
+          if (col) colors.push(col)
+          this.scars.push({ wx: x, wy: y, wz: z, originalBlock: block, destroyedAt: now })
+          this.markDirty(x, y, z, AIR, dirty)
+        }
+      }
+    }
+    this.rebuildDirty(dirty)
+    return colors
+  }
+
+  tickRegen(now: number, playerPositions: THREE.Vector3[]) {
+    if (this.scars.length === 0) return
+    const remaining: Scar[] = []
+    const dirty = new Set<string>()
+    let restored = 0
+    for (const scar of this.scars) {
+      if (restored >= REGEN_MAX_PER_TICK) { remaining.push(scar); continue }
+      if (now - scar.destroyedAt < REGEN_DELAY_MS) { remaining.push(scar); continue }
+      let blocked = false
+      for (const p of playerPositions) {
+        const dx = p.x - (scar.wx + 0.5)
+        const dz = p.z - (scar.wz + 0.5)
+        if (Math.abs(dx) < 1.2 && Math.abs(dz) < 1.2 && p.y > scar.wy - 2.0 && p.y < scar.wy + 2.5) {
+          blocked = true; break
+        }
+      }
+      if (blocked) { remaining.push(scar); continue }
+      const cx = Math.floor(scar.wx / CHUNK_SIZE)
+      const cz = Math.floor(scar.wz / CHUNK_SIZE)
+      const c = this.getChunk(cx, cz)
+      if (!c) { remaining.push(scar); continue }
+      const lx = scar.wx - cx * CHUNK_SIZE
+      const lz = scar.wz - cz * CHUNK_SIZE
+      if (c.get(lx, scar.wy, lz) !== AIR) continue // someone refilled or rebuilt; drop scar
+      this.markDirty(scar.wx, scar.wy, scar.wz, scar.originalBlock, dirty)
+      restored++
+    }
+    this.scars = remaining
+    this.rebuildDirty(dirty)
+  }
+
+  private markDirty(wx: number, wy: number, wz: number, value: number, dirty: Set<string>) {
+    const cx = Math.floor(wx / CHUNK_SIZE)
+    const cz = Math.floor(wz / CHUNK_SIZE)
+    const c = this.getChunk(cx, cz)
+    if (!c) return
+    const lx = wx - cx * CHUNK_SIZE
+    const lz = wz - cz * CHUNK_SIZE
+    c.set(lx, wy, lz, value)
+    dirty.add(`${cx},${cz}`)
+    if (lx === 0) dirty.add(`${cx - 1},${cz}`)
+    if (lx === CHUNK_SIZE - 1) dirty.add(`${cx + 1},${cz}`)
+    if (lz === 0) dirty.add(`${cx},${cz - 1}`)
+    if (lz === CHUNK_SIZE - 1) dirty.add(`${cx},${cz + 1}`)
+  }
+
+  private rebuildDirty(dirty: Set<string>) {
+    for (const k of dirty) {
+      const [sx, sz] = k.split(',')
+      const cx = parseInt(sx, 10)
+      const cz = parseInt(sz, 10)
+      const c = this.getChunk(cx, cz)
+      if (!c) continue
+      c.dirty = true
+      this.buildMeshFor(cx, cz)
+    }
   }
 
   key(cx: number, cz: number) {

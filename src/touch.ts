@@ -79,7 +79,11 @@ export interface TouchState {
   keys: Set<string>
 }
 
-export function installTouchControls(player: Player, canvas: HTMLCanvasElement, overlay: HTMLDivElement): TouchState {
+export interface TouchControlOpts {
+  onFire?: () => void
+}
+
+export function installTouchControls(player: Player, canvas: HTMLCanvasElement, overlay: HTMLDivElement, opts: TouchControlOpts = {}): TouchState {
   document.body.classList.add('touch')
   const ui = buildUI()
   const keys = new Set<string>()
@@ -178,14 +182,21 @@ export function installTouchControls(player: Player, canvas: HTMLCanvasElement, 
   ui.down.addEventListener('touchcancel', endDown, { passive: false })
 
   // Look-drag: anywhere on the canvas that isn't a control.
+  // A short tap that didn't drag fires a projectile.
   let lookId: number | null = null
   let lookLast: { x: number; y: number } | null = null
+  let tapStart: { id: number; t: number; x: number; y: number; moved: number } | null = null
+  const TAP_MS = 250
+  const TAP_PX = 14
+  const wasActiveBeforeTap = { v: false }
 
   canvas.addEventListener('touchstart', (e) => {
     if (lookId !== null) return
     const t = e.changedTouches[0]
     lookId = t.identifier
     lookLast = { x: t.clientX, y: t.clientY }
+    tapStart = { id: t.identifier, t: performance.now(), x: t.clientX, y: t.clientY, moved: 0 }
+    wasActiveBeforeTap.v = state.active
     state.active = true
     overlay.classList.add('hidden')
   }, { passive: true })
@@ -197,6 +208,7 @@ export function installTouchControls(player: Player, canvas: HTMLCanvasElement, 
       const dx = t.clientX - lookLast.x
       const dy = t.clientY - lookLast.y
       lookLast = { x: t.clientX, y: t.clientY }
+      if (tapStart) tapStart.moved += Math.hypot(dx, dy)
       player.applyMouse(dx * LOOK_SCALE, dy * LOOK_SCALE)
     }
   }, { passive: true })
@@ -205,8 +217,14 @@ export function installTouchControls(player: Player, canvas: HTMLCanvasElement, 
     if (lookId === null) return
     for (const t of Array.from(e.changedTouches)) {
       if (t.identifier !== lookId) continue
+      const now = performance.now()
+      if (wasActiveBeforeTap.v && tapStart && tapStart.id === lookId &&
+          now - tapStart.t < TAP_MS && tapStart.moved < TAP_PX) {
+        opts.onFire?.()
+      }
       lookId = null
       lookLast = null
+      tapStart = null
     }
   }
   canvas.addEventListener('touchend', endLook, { passive: true })
