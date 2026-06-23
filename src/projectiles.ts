@@ -18,6 +18,15 @@ interface Projectile {
   vel: THREE.Vector3
   mesh: THREE.Mesh
   bornAt: number
+  radiusScale: number
+  isRemote: boolean
+}
+
+export interface BlastEvent {
+  hit: THREE.Vector3
+  radius: number
+  local: boolean
+  voxels: Array<[number, number, number, number]>
 }
 
 interface Debris {
@@ -33,23 +42,67 @@ export class Projectiles {
   private debris: Debris[] = []
   private ballGeo = new THREE.IcosahedronGeometry(BALL_RADIUS, 1)
   private debrisGeo = new THREE.BoxGeometry(0.32, 0.32, 0.32)
+  private debrisMatCache = new Map<string, THREE.MeshLambertMaterial>()
+  private ballMatCache = new Map<number, THREE.MeshLambertMaterial>()
 
   constructor(scene: THREE.Scene) {
     this.scene = scene
   }
 
-  fire(origin: THREE.Vector3, direction: THREE.Vector3, now: number) {
-    const color = BALL_PALETTE[Math.floor(Math.random() * BALL_PALETTE.length)]
-    const mat = new THREE.MeshLambertMaterial({ color, emissive: color, emissiveIntensity: 0.45 })
+  private debrisMaterial(rgb: [number, number, number]): THREE.MeshLambertMaterial {
+    const key = `${(rgb[0] * 255) | 0}-${(rgb[1] * 255) | 0}-${(rgb[2] * 255) | 0}`
+    let m = this.debrisMatCache.get(key)
+    if (!m) {
+      m = new THREE.MeshLambertMaterial({ color: new THREE.Color(rgb[0], rgb[1], rgb[2]) })
+      this.debrisMatCache.set(key, m)
+    }
+    return m
+  }
+
+  private ballMaterial(color: number): THREE.MeshLambertMaterial {
+    let m = this.ballMatCache.get(color)
+    if (!m) {
+      m = new THREE.MeshLambertMaterial({ color, emissive: color, emissiveIntensity: 0.45 })
+      this.ballMatCache.set(color, m)
+    }
+    return m
+  }
+
+  fire(origin: THREE.Vector3, direction: THREE.Vector3, now: number, radiusScale = 1, color?: number): number {
+    const ballColor = color ?? BALL_PALETTE[Math.floor(Math.random() * BALL_PALETTE.length)]
+    const mat = this.ballMaterial(ballColor)
     const mesh = new THREE.Mesh(this.ballGeo, mat)
     mesh.castShadow = true
+    mesh.scale.setScalar(radiusScale)
     mesh.position.copy(origin)
     this.scene.add(mesh)
     const vel = direction.clone().normalize().multiplyScalar(BALL_SPEED)
-    this.projectiles.push({ pos: origin.clone(), vel, mesh, bornAt: now })
+    this.projectiles.push({ pos: origin.clone(), vel, mesh, bornAt: now, radiusScale, isRemote: false })
+    return ballColor
+  }
+
+  // Remote-fired projectile: same physics, but on hit it silently despawns. The
+  // server-broadcast blast event drives the destruction visuals separately.
+  fireRemote(origin: THREE.Vector3, direction: THREE.Vector3, now: number, radiusScale: number, color: number) {
+    const mat = this.ballMaterial(color)
+    const mesh = new THREE.Mesh(this.ballGeo, mat)
+    mesh.castShadow = true
+    mesh.scale.setScalar(radiusScale)
+    mesh.position.copy(origin)
+    this.scene.add(mesh)
+    const vel = direction.clone().normalize().multiplyScalar(BALL_SPEED)
+    this.projectiles.push({ pos: origin.clone(), vel, mesh, bornAt: now, radiusScale, isRemote: true })
+  }
+
+  // Most-recent blast (if any) this frame; main loop reads + clears for hit-flash etc.
+  lastBlast: BlastEvent | null = null
+
+  activeProjectiles(): { position: THREE.Vector3 }[] {
+    return this.projectiles.map((p) => ({ position: p.pos }))
   }
 
   update(dt: number, now: number, world: World) {
+    this.lastBlast = null
     for (let i = this.projectiles.length - 1; i >= 0; i--) {
       const p = this.projectiles[i]
       if (now - p.bornAt > BALL_LIFETIME_MS) { this.killBall(i); continue }
@@ -69,7 +122,7 @@ export class Projectiles {
       }
       p.mesh.position.copy(p.pos)
       if (hit) {
-        this.detonate(world, p.pos, now)
+        if (!p.isRemote) this.detonate(world, p.pos, now, p.radiusScale)
         this.killBall(i)
       }
     }
@@ -90,16 +143,29 @@ export class Projectiles {
     }
   }
 
-  private detonate(world: World, hit: THREE.Vector3, now: number) {
-    const colors = world.applyBlast(hit, EXPLOSION_RADIUS, now)
+  // External callers (multiplayer.onRemoteBlast) trigger this to apply the
+  // destruction + visuals without spawning a local projectile.
+  detonateAt(world: World, hit: THREE.Vector3, radius: number, now: number, local: boolean) {
+    this.detonateInternal(world, hit, now, radius, local)
+  }
+
+  private detonate(world: World, hit: THREE.Vector3, now: number, radiusScale: number) {
+    const radius = EXPLOSION_RADIUS * radiusScale
+    this.detonateInternal(world, hit, now, radius, true)
+  }
+
+  private detonateInternal(world: World, hit: THREE.Vector3, now: number, radius: number, local: boolean) {
+    const colors = world.applyBlast(hit, radius, now)
+    this.lastBlast = { hit: hit.clone(), radius, local, voxels: world.lastBlastVoxels.slice() }
+    const radiusScale = radius / EXPLOSION_RADIUS
     const fallback: [number, number, number] = [0.95, 0.95, 0.95]
-    for (let i = 0; i < DEBRIS_PER_BLAST; i++) {
+    const count = Math.round(DEBRIS_PER_BLAST * radiusScale)
+    for (let i = 0; i < count; i++) {
       const col = colors.length ? colors[i % colors.length] : fallback
-      const mat = new THREE.MeshLambertMaterial({
-        color: new THREE.Color(col[0], col[1], col[2]),
-      })
+      const mat = this.debrisMaterial(col)
       const mesh = new THREE.Mesh(this.debrisGeo, mat)
       mesh.castShadow = true
+      mesh.scale.setScalar(radiusScale)
       mesh.position.copy(hit)
       this.scene.add(mesh)
       const dir = randomUnit().multiplyScalar(5 + Math.random() * 7)
@@ -111,14 +177,14 @@ export class Projectiles {
   private killBall(idx: number) {
     const p = this.projectiles[idx]
     this.scene.remove(p.mesh)
-    ;(p.mesh.material as THREE.Material).dispose()
+    // material is pooled — do not dispose
     this.projectiles.splice(idx, 1)
   }
 
   private killDebris(idx: number) {
     const d = this.debris[idx]
     this.scene.remove(d.mesh)
-    ;(d.mesh.material as THREE.Material).dispose()
+    // material is pooled — do not dispose
     this.debris.splice(idx, 1)
   }
 }

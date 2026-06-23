@@ -4,12 +4,41 @@ import { Player } from './player'
 const MULTIPLAYER_URL = 'wss://three-multiplayer.grant-3a8.workers.dev'
 const STATE_SEND_HZ = 10
 const LERP_SPEED = 12 // higher = snappier, less smooth
+export const CLIENT_BUILD = 'three-mp-v2'
+
+export interface BlastEvent {
+  hit: [number, number, number]
+  radius: number
+  voxels: Array<[number, number, number, number]>
+}
+
+export interface RegenEvent {
+  voxels: Array<[number, number, number, number]>
+}
+
+export interface ShotEvent {
+  fromId: string
+  origin: [number, number, number]
+  dir: [number, number, number]
+  color: number
+  radiusScale: number
+}
+
+export interface MultiplayerHooks {
+  onSnapshot?(voxels: Array<{ wx: number; wy: number; wz: number; block: number }>): void
+  onRemoteBlast?(ev: BlastEvent): void
+  onRemoteRegen?(ev: RegenEvent): void
+  onRemoteShot?(ev: ShotEvent): void
+}
 
 type ServerMsg =
-  | { type: 'welcome'; id: string; peers: PeerInfo[] }
+  | { type: 'welcome'; id: string; peers: PeerInfo[]; snapshot?: Array<{ wx: number; wy: number; wz: number; block: number; original: number }>; build?: string }
   | { type: 'peer-join'; id: string; name: string; color: number }
   | { type: 'peer-leave'; id: string }
   | { type: 'peer-state'; id: string; x: number; y: number; z: number; yaw: number; pitch: number }
+  | { type: 'shot'; from: string; payload: { origin: [number, number, number]; dir: [number, number, number]; color: number; radiusScale: number } }
+  | { type: 'blast'; payload: { hit: [number, number, number]; radius: number; voxels: Array<[number, number, number, number]> }; ts: number }
+  | { type: 'regen'; voxels: Array<[number, number, number, number]> }
   | { type: 'pong' }
 
 interface PeerInfo { id: string; name: string; color: number }
@@ -35,6 +64,8 @@ export class Multiplayer {
   selfId: string | null = null
   ws: WebSocket | null = null
   peers = new Map<string, RemotePeer>()
+  hooks: MultiplayerHooks = {}
+  serverBuild: string | null = null
   private lastSend = 0
   private reconnectTimer: number | null = null
   private status: 'connecting' | 'connected' | 'closed' = 'connecting'
@@ -45,6 +76,34 @@ export class Multiplayer {
     this.selfName = name
   }
 
+  setHooks(hooks: MultiplayerHooks) {
+    this.hooks = hooks
+  }
+
+  isConnected(): boolean {
+    return this.status === 'connected' && this.ws !== null && this.ws.readyState === WebSocket.OPEN
+  }
+
+  sendShot(origin: THREE.Vector3, dir: THREE.Vector3, color: number, radiusScale: number) {
+    if (!this.isConnected()) return
+    this.ws!.send(JSON.stringify({
+      type: 'shot',
+      origin: [origin.x, origin.y, origin.z],
+      dir: [dir.x, dir.y, dir.z],
+      color, radiusScale,
+    }))
+  }
+
+  sendBlast(hit: THREE.Vector3, radius: number, voxels: Array<[number, number, number, number]>) {
+    if (!this.isConnected() || voxels.length === 0) return
+    this.ws!.send(JSON.stringify({
+      type: 'blast',
+      hit: [hit.x, hit.y, hit.z],
+      radius,
+      voxels,
+    }))
+  }
+
   connect(room: string) {
     this.status = 'connecting'
     const ws = new WebSocket(`${MULTIPLAYER_URL}/room/${encodeURIComponent(room)}`)
@@ -52,7 +111,7 @@ export class Multiplayer {
 
     ws.addEventListener('open', () => {
       this.status = 'connected'
-      ws.send(JSON.stringify({ type: 'hello', name: this.selfName }))
+      ws.send(JSON.stringify({ type: 'hello', name: this.selfName, build: CLIENT_BUILD }))
     })
     ws.addEventListener('message', (ev) => {
       try {
@@ -81,7 +140,11 @@ export class Multiplayer {
     switch (msg.type) {
       case 'welcome':
         this.selfId = msg.id
+        if (typeof msg.build === 'string') this.serverBuild = msg.build
         for (const p of msg.peers) this.addPeer(p)
+        if (msg.snapshot && this.hooks.onSnapshot) {
+          this.hooks.onSnapshot(msg.snapshot.map((v) => ({ wx: v.wx, wy: v.wy, wz: v.wz, block: v.block })))
+        }
         return
       case 'peer-join':
         this.addPeer({ id: msg.id, name: msg.name, color: msg.color })
@@ -104,6 +167,23 @@ export class Multiplayer {
         p.target.pitch = msg.pitch
         return
       }
+      case 'shot':
+        this.hooks.onRemoteShot?.({
+          fromId: msg.from,
+          origin: msg.payload.origin,
+          dir: msg.payload.dir,
+          color: msg.payload.color,
+          radiusScale: msg.payload.radiusScale,
+        })
+        return
+      case 'blast':
+        this.hooks.onRemoteBlast?.({
+          hit: msg.payload.hit, radius: msg.payload.radius, voxels: msg.payload.voxels,
+        })
+        return
+      case 'regen':
+        this.hooks.onRemoteRegen?.({ voxels: msg.voxels })
+        return
     }
   }
 

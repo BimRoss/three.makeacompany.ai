@@ -117,12 +117,17 @@ interface Scar {
 
 const REGEN_DELAY_MS = 25000
 const REGEN_MAX_PER_TICK = 16
+const MAX_SCARS = 2000
 
 export class World {
   chunks = new Map<string, Chunk>()
   scene: THREE.Scene
   material: THREE.Material
   scars: Scar[] = []
+  // Server-owned regen when connected to multiplayer. Disables local scar/regen.
+  serverRegenMode = false
+  // Overrides delivered for chunks not yet generated. Drained inside getOrGenerateChunk.
+  pendingOverrides = new Map<string, Array<[number, number, number, number]>>()
 
   constructor(scene: THREE.Scene) {
     this.scene = scene
@@ -142,7 +147,16 @@ export class World {
     return [((hex >> 16) & 0xff) / 255, ((hex >> 8) & 0xff) / 255, (hex & 0xff) / 255]
   }
 
+  // After applyBlast, columns where any voxel was carved get a (wx, wz, highestCarvedY)
+  // entry pushed here. Falling-block cascade reads + clears this list.
+  carvedColumns: { wx: number; wz: number; topY: number }[] = []
+
+  // Last applyBlast also leaves the per-voxel list here so the caller can ship
+  // (wx, wy, wz, original) tuples to the multiplayer worker.
+  lastBlastVoxels: Array<[number, number, number, number]> = []
+
   applyBlast(hit: THREE.Vector3, radius: number, now: number): [number, number, number][] {
+    this.lastBlastVoxels = []
     const minX = Math.floor(hit.x - radius)
     const maxX = Math.floor(hit.x + radius)
     const minY = Math.max(0, Math.floor(hit.y - radius))
@@ -152,6 +166,7 @@ export class World {
     const r2 = radius * radius
     const colors: [number, number, number][] = []
     const dirty = new Set<string>()
+    const columnTop = new Map<string, number>() // "wx,wz" -> highest carved y
     for (let y = minY; y <= maxY; y++) {
       for (let z = minZ; z <= maxZ; z++) {
         for (let x = minX; x <= maxX; x++) {
@@ -163,16 +178,46 @@ export class World {
           if (block === AIR) continue
           const col = this.topColorOf(block)
           if (col) colors.push(col)
-          this.scars.push({ wx: x, wy: y, wz: z, originalBlock: block, destroyedAt: now })
+          if (!this.serverRegenMode) {
+            this.scars.push({ wx: x, wy: y, wz: z, originalBlock: block, destroyedAt: now })
+          }
+          this.lastBlastVoxels.push([x, y, z, block])
           this.markDirty(x, y, z, AIR, dirty)
+          const k = `${x},${z}`
+          const prev = columnTop.get(k)
+          if (prev === undefined || y > prev) columnTop.set(k, y)
         }
       }
+    }
+    for (const [k, top] of columnTop) {
+      const [sx, sz] = k.split(',')
+      this.carvedColumns.push({ wx: parseInt(sx, 10), wz: parseInt(sz, 10), topY: top })
+    }
+    if (this.scars.length > MAX_SCARS) {
+      // Drop oldest beyond the cap. They lose regen, but unbounded growth is worse.
+      this.scars.splice(0, this.scars.length - MAX_SCARS)
     }
     this.rebuildDirty(dirty)
     return colors
   }
 
+  // Public helpers the falling-block module uses to mutate voxels and rebuild meshes.
+  setCellDirect(wx: number, wy: number, wz: number, value: number, dirty: Set<string>) {
+    this.markDirty(wx, wy, wz, value, dirty)
+  }
+
+  rebuildDirtyKeys(dirty: Set<string>) {
+    this.rebuildDirty(dirty)
+  }
+
+  consumeCarvedColumns(): { wx: number; wz: number; topY: number }[] {
+    const out = this.carvedColumns
+    this.carvedColumns = []
+    return out
+  }
+
   tickRegen(now: number, playerPositions: THREE.Vector3[]) {
+    if (this.serverRegenMode) return
     if (this.scars.length === 0) return
     const remaining: Scar[] = []
     const dirty = new Set<string>()
@@ -240,8 +285,37 @@ export class World {
     if (c) return c
     c = new Chunk(cx, cz)
     generateChunk(c)
+    // Drain any overrides delivered before this chunk existed.
+    const pending = this.pendingOverrides.get(k)
+    if (pending) {
+      for (const [lx, ly, lz, v] of pending) c.set(lx, ly, lz, v)
+      this.pendingOverrides.delete(k)
+    }
     this.chunks.set(k, c)
     return c
+  }
+
+  // Single-voxel mutation that respects the pending-override stash when the chunk
+  // hasn't been generated yet. Used by remote blast / regen handlers + snapshot replay.
+  applyOverride(wx: number, wy: number, wz: number, value: number): boolean {
+    if (wy < 0 || wy >= CHUNK_HEIGHT) return false
+    const cx = Math.floor(wx / CHUNK_SIZE)
+    const cz = Math.floor(wz / CHUNK_SIZE)
+    const lx = wx - cx * CHUNK_SIZE
+    const lz = wz - cz * CHUNK_SIZE
+    const k = this.key(cx, cz)
+    const c = this.chunks.get(k)
+    if (!c) {
+      let list = this.pendingOverrides.get(k)
+      if (!list) { list = []; this.pendingOverrides.set(k, list) }
+      list.push([lx, wy, lz, value])
+      return false
+    }
+    if (c.get(lx, wy, lz) === value) return false
+    const dirty = new Set<string>()
+    this.markDirty(wx, wy, wz, value, dirty)
+    this.rebuildDirty(dirty)
+    return true
   }
 
   getChunk(cx: number, cz: number): Chunk | null {

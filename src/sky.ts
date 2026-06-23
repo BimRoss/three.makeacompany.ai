@@ -22,6 +22,10 @@ interface SkyEntity {
   bobPhase: number
   altitude: number
   spinRate?: number
+  popable?: boolean
+  poppedAt?: number
+  altRange?: [number, number]
+  speed?: number
 }
 
 export class Sky {
@@ -59,12 +63,18 @@ export class Sky {
       const color = SPLASH_COLORS[i % SPLASH_COLORS.length]
       const g = makeBalloon(color)
       const e = this.placeNew(g, BALLOON_ALT_RANGE, 1.6)
+      e.popable = true
+      e.altRange = BALLOON_ALT_RANGE
+      e.speed = 1.6
       this.entities.push(e)
     }
     for (let i = 0; i < planeCount; i++) {
       const color = SPLASH_COLORS[(i + 2) % SPLASH_COLORS.length]
       const g = makePlane(color)
       const e = this.placeNew(g, PLANE_ALT_RANGE, 8.5)
+      e.popable = true
+      e.altRange = PLANE_ALT_RANGE
+      e.speed = 8.5
       this.entities.push(e)
     }
     for (let i = 0; i < cloudCount; i++) {
@@ -78,8 +88,44 @@ export class Sky {
     this.spawnBillboard()
   }
 
+  // Returns the color of the first popable entity within `radius` of `point` if any was popped.
+  // Pop respawns after 10s in a fresh position.
+  popAt(point: THREE.Vector3, radius: number, now: number): boolean {
+    const r2 = radius * radius
+    for (const e of this.entities) {
+      if (!e.popable || e.poppedAt) continue
+      const dx = e.group.position.x - point.x
+      const dy = e.group.position.y - point.y
+      const dz = e.group.position.z - point.z
+      if (dx * dx + dy * dy + dz * dz > r2) continue
+      this.scene.remove(e.group)
+      e.poppedAt = now
+      return true
+    }
+    return false
+  }
+
   update(dt: number, now: number) {
     for (const e of this.entities) {
+      if (e.poppedAt) {
+        if (now - e.poppedAt > 10000 && e.altRange) {
+          // Respawn at a new spot.
+          const angle = Math.random() * Math.PI * 2
+          const r = WANDER_RADIUS * (0.4 + Math.random() * 0.5)
+          e.group.position.set(
+            this.player.x + Math.cos(angle) * r,
+            e.altRange[0] + Math.random() * (e.altRange[1] - e.altRange[0]),
+            this.player.z + Math.sin(angle) * r,
+          )
+          e.altitude = e.group.position.y
+          const dir = Math.random() * Math.PI * 2
+          const sp = e.speed ?? 2
+          e.velocity.set(Math.cos(dir) * sp, 0, Math.sin(dir) * sp)
+          this.scene.add(e.group)
+          e.poppedAt = undefined
+        }
+        continue
+      }
       e.group.position.x += e.velocity.x * dt
       e.group.position.z += e.velocity.z * dt
       e.group.position.y = e.altitude + Math.sin(now * 0.0008 + e.bobPhase) * 0.8

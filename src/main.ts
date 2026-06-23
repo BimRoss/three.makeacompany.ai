@@ -6,6 +6,7 @@ import { NPCManager } from './npcs'
 import { isTouchDevice, installTouchControls } from './touch'
 import { Multiplayer } from './multiplayer'
 import { Projectiles } from './projectiles'
+import { FallingBlocks } from './falling'
 
 const RENDER_DISTANCE = 6 // chunks in each direction
 const CHUNKS_PER_FRAME = 2 // amortise chunk build cost
@@ -73,6 +74,24 @@ const playerName = (urlName ?? storedName ?? `guest-${Math.floor(Math.random() *
 if (urlName) { try { localStorage.setItem(STORED_NAME_KEY, playerName) } catch { /* ignore */ } }
 else if (!storedName) { try { localStorage.setItem(STORED_NAME_KEY, playerName) } catch { /* ignore */ } }
 const multiplayer = new Multiplayer(scene, player, playerName)
+multiplayer.setHooks({
+  onSnapshot(voxels) {
+    world.serverRegenMode = true
+    for (const v of voxels) world.applyOverride(v.wx, v.wy, v.wz, v.block)
+  },
+  onRemoteBlast(ev) {
+    const hit = new THREE.Vector3(ev.hit[0], ev.hit[1], ev.hit[2])
+    projectiles.detonateAt(world, hit, ev.radius, performance.now(), false)
+  },
+  onRemoteRegen(ev) {
+    for (const [wx, wy, wz, block] of ev.voxels) world.applyOverride(wx, wy, wz, block)
+  },
+  onRemoteShot(ev) {
+    const origin = new THREE.Vector3(ev.origin[0], ev.origin[1], ev.origin[2])
+    const dir = new THREE.Vector3(ev.dir[0], ev.dir[1], ev.dir[2])
+    projectiles.fireRemote(origin, dir, performance.now(), ev.radiusScale, ev.color)
+  },
+})
 multiplayer.connect(room)
 
 const buildQueue: { cx: number; cz: number; d: number }[] = []
@@ -109,9 +128,19 @@ const canvas = renderer.domElement
 const touch = isTouchDevice()
 
 const projectiles = new Projectiles(scene)
+const falling = new FallingBlocks(scene)
 let lastFireAt = 0
 const FIRE_COOLDOWN_MS = 140
-function tryFire() {
+const MAX_CHARGE_MS = 1500
+const MAX_CHARGE_SCALE = 2.0
+
+function chargeFrom(holdMs: number): number {
+  if (holdMs <= 120) return 1
+  const t = Math.min(1, (holdMs - 120) / (MAX_CHARGE_MS - 120))
+  return 1 + (MAX_CHARGE_SCALE - 1) * t
+}
+
+function tryFire(holdMs: number = 0) {
   const now = performance.now()
   if (now - lastFireAt < FIRE_COOLDOWN_MS) return
   lastFireAt = now
@@ -123,7 +152,10 @@ function tryFire() {
   )
   const origin = new THREE.Vector3(player.position.x, player.position.y + 1.5, player.position.z)
     .addScaledVector(dir, 0.8)
-  projectiles.fire(origin, dir, now)
+  const scale = chargeFrom(holdMs)
+  const ballColor = projectiles.fire(origin, dir, now, scale)
+  player.kick(0.04 * scale)
+  multiplayer.sendShot(origin, dir, ballColor, scale)
 }
 
 let keys = new Set<string>()
@@ -157,10 +189,18 @@ if (!touch) {
     player.applyMouse(e.movementX, e.movementY)
   })
 
+  let chargeStart: number | null = null
   canvas.addEventListener('mousedown', (e) => {
     if (e.button !== 0 || !input.active) return
-    tryFire()
+    chargeStart = performance.now()
   })
+  canvas.addEventListener('mouseup', (e) => {
+    if (e.button !== 0 || !input.active || chargeStart === null) return
+    const holdMs = performance.now() - chargeStart
+    chargeStart = null
+    tryFire(holdMs)
+  })
+  window.addEventListener('blur', () => { chargeStart = null })
 }
 
 window.addEventListener('resize', () => {
@@ -220,6 +260,13 @@ let lastPlayerChunkX = NaN
 let lastPlayerChunkZ = NaN
 const regenPositions: THREE.Vector3[] = []
 
+// Hit-flash: white point light spawned at blast site, fades to zero over ~220ms.
+interface HitFlash { light: THREE.PointLight; bornAt: number }
+const hitFlashes: HitFlash[] = []
+const HIT_FLASH_MS = 220
+const HIT_FLASH_PEAK = 18
+const crosshair = document.getElementById('crosshair')
+
 function frame(now: number) {
   const dt = Math.min(0.05, (now - last) / 1000)
   last = now
@@ -263,6 +310,42 @@ function frame(now: number) {
   npcs.update(dt, world)
   multiplayer.update(dt, now)
   projectiles.update(dt, now, world)
+  falling.update(dt, now, world)
+  player.decayRecoil(dt)
+
+  // Hit-flash + crosshair pulse + balloon pop, all driven by projectiles.lastBlast.
+  if (projectiles.lastBlast) {
+    const { hit, radius, local, voxels } = projectiles.lastBlast
+    const light = new THREE.PointLight(0xFFE9A8, HIT_FLASH_PEAK * radius / 2.4, 28, 1.8)
+    light.position.copy(hit)
+    scene.add(light)
+    hitFlashes.push({ light, bornAt: now })
+    if (crosshair) {
+      crosshair.classList.add('pulse')
+      window.setTimeout(() => crosshair.classList.remove('pulse'), 140)
+    }
+    sky.popAt(hit, Math.max(radius + 1.5, 4), now)
+    if (local && voxels.length > 0) {
+      multiplayer.sendBlast(hit, radius, voxels)
+    }
+  }
+  for (let i = hitFlashes.length - 1; i >= 0; i--) {
+    const f = hitFlashes[i]
+    const age = now - f.bornAt
+    if (age >= HIT_FLASH_MS) { scene.remove(f.light); hitFlashes.splice(i, 1); continue }
+    f.light.intensity = HIT_FLASH_PEAK * (1 - age / HIT_FLASH_MS)
+  }
+
+  // Also pop any balloon a projectile passes through mid-flight.
+  for (const p of projectiles.activeProjectiles()) {
+    if (sky.popAt(p.position, 2.2, now)) {
+      // visual: trigger a small crosshair pulse to acknowledge the pop.
+      if (crosshair) {
+        crosshair.classList.add('pulse')
+        window.setTimeout(() => crosshair.classList.remove('pulse'), 140)
+      }
+    }
+  }
 
   if (now - lastRegenAt > 1500) {
     regenPositions.length = 0

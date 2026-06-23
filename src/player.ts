@@ -22,6 +22,13 @@ export class Player {
   pitch = 0
   onGround = false
   flying = false
+  // Transient camera pitch offset for fire recoil. Springs back each frame.
+  recoilPitch = 0
+
+  kick(amount: number) {
+    this.recoilPitch += amount
+    if (this.recoilPitch > 0.18) this.recoilPitch = 0.18
+  }
 
   toggleFly() {
     this.flying = !this.flying
@@ -52,6 +59,11 @@ export class Player {
 
   rightVector() {
     return new THREE.Vector3(Math.cos(this.yaw), 0, -Math.sin(this.yaw))
+  }
+
+  decayRecoil(dt: number) {
+    this.recoilPitch *= Math.exp(-dt * 14)
+    if (Math.abs(this.recoilPitch) < 1e-4) this.recoilPitch = 0
   }
 
   update(dt: number, keys: Set<string>, world: World) {
@@ -156,7 +168,7 @@ export class Player {
 
   applyToCamera(camera: THREE.PerspectiveCamera) {
     camera.position.set(this.position.x, this.position.y + EYE_OFFSET, this.position.z)
-    const euler = new THREE.Euler(this.pitch, this.yaw, 0, 'YXZ')
+    const euler = new THREE.Euler(this.pitch + this.recoilPitch, this.yaw, 0, 'YXZ')
     camera.quaternion.setFromEuler(euler)
   }
 }
