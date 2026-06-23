@@ -28,13 +28,12 @@ export const CHUNK_SIZE = 16
 export const CHUNK_HEIGHT = 96
 export const SEED = 0xC0B838
 
-const SEA_LEVEL = 28
-const BASE_HEIGHT = 30
-const HEIGHT_AMPLITUDE = 18
-const NOISE_SCALE = 0.018
-
-const CITY_RADIUS = 220
-const CITY_FALLOFF = 90
+const SEA_LEVEL = 26
+const BASE_HEIGHT = 32
+const HEIGHT_AMPLITUDE = 26
+const NOISE_SCALE = 0.014
+const RIDGE_SCALE = 0.006
+const RIDGE_AMP = 18
 
 // top, side, bottom (linear sRGB hex)
 // Monochrome palette — makeacompany.ai brand: white/black with color splashes via flowers and lit windows.
@@ -64,6 +63,14 @@ const COLORS: Record<number, [number, number, number]> = {
 
 const EMISSIVE: Set<number> = new Set([
   GLASS_LIT_YELLOW, GLASS_LIT_CYAN, GLASS_LIT_PINK, LAMP_BULB,
+])
+
+// Blocks that count as "built" structure for Jenga-style collapse. Terrain blocks
+// (stone/dirt/grass/sand) are excluded so floating islands don't dissolve when grazed.
+const STRUCTURAL_BLOCKS: Set<number> = new Set([
+  CONCRETE_LIGHT, CONCRETE_DARK,
+  GLASS_DARK, GLASS_LIT_YELLOW, GLASS_LIT_CYAN, GLASS_LIT_PINK,
+  ROOF, WOOD,
 ])
 
 const FLOWER_BLOCKS = [FLOWER_RED, FLOWER_YELLOW, FLOWER_CYAN, FLOWER_PINK]
@@ -151,6 +158,11 @@ export class World {
   // entry pushed here. Falling-block cascade reads + clears this list.
   carvedColumns: { wx: number; wz: number; topY: number }[] = []
 
+  // After applyBlast, any structural block left floating (no path through structural
+  // neighbors to a terrain-grounded one) gets queued here. The falling-block module
+  // drains it and tips the whole upper structure over Jenga-style.
+  collapseQueue: Array<{ wx: number; wy: number; wz: number; block: number }> = []
+
   // Last applyBlast also leaves the per-voxel list here so the caller can ship
   // (wx, wy, wz, original) tuples to the multiplayer worker.
   lastBlastVoxels: Array<[number, number, number, number]> = []
@@ -197,8 +209,94 @@ export class World {
       // Drop oldest beyond the cap. They lose regen, but unbounded growth is worse.
       this.scars.splice(0, this.scars.length - MAX_SCARS)
     }
+    // Jenga collapse: anything structural that lost its support tips over.
+    this.queueStructuralCollapse(minX, maxX, minZ, maxZ)
     this.rebuildDirty(dirty)
     return colors
+  }
+
+  // After a blast, sweep a bbox around the carve site and queue any structural
+  // block (concrete, glass, roof, wood) that no longer reaches terrain through a
+  // chain of structural neighbors. The falling module drains the queue and
+  // tumbles them down so towers topple when you knock the base out.
+  private queueStructuralCollapse(minX: number, maxX: number, minZ: number, maxZ: number) {
+    const expand = 10
+    const x0 = minX - expand, x1 = maxX + expand
+    const z0 = minZ - expand, z1 = maxZ + expand
+    const y0 = 1, y1 = CHUNK_HEIGHT - 1
+
+    // Collect structural blocks in bbox.
+    const cells = new Map<number, number>() // packed key -> block
+    const pack = (x: number, y: number, z: number) =>
+      ((x - x0) * (z1 - z0 + 1) + (z - z0)) * CHUNK_HEIGHT + y
+    const unpack = (k: number) => {
+      const y = k % CHUNK_HEIGHT
+      const rest = Math.floor(k / CHUNK_HEIGHT)
+      const dz = rest % (z1 - z0 + 1)
+      const dx = Math.floor(rest / (z1 - z0 + 1))
+      return [x0 + dx, y, z0 + dz] as const
+    }
+
+    for (let y = y0; y <= y1; y++) {
+      for (let z = z0; z <= z1; z++) {
+        for (let x = x0; x <= x1; x++) {
+          const b = this.getBlock(x, y, z)
+          if (STRUCTURAL_BLOCKS.has(b)) cells.set(pack(x, y, z), b)
+        }
+      }
+    }
+    if (cells.size === 0) return
+
+    // BFS seeds: structural blocks whose neighbor below is terrain (grounded), or
+    // whose outside-bbox neighbor is structural (treat as grounded via external chain).
+    const grounded = new Set<number>()
+    const stack: number[] = []
+    for (const k of cells.keys()) {
+      const [x, y, z] = unpack(k)
+      const below = this.getBlock(x, y - 1, z)
+      if (below !== AIR && !STRUCTURAL_BLOCKS.has(below) && this.isSolid(x, y - 1, z)) {
+        grounded.add(k); stack.push(k); continue
+      }
+      if (x === x0 || x === x1 || z === z0 || z === z1) {
+        let nb = AIR
+        if (x === x0) nb = this.getBlock(x - 1, y, z)
+        else if (x === x1) nb = this.getBlock(x + 1, y, z)
+        else if (z === z0) nb = this.getBlock(x, y, z - 1)
+        else nb = this.getBlock(x, y, z + 1)
+        if (STRUCTURAL_BLOCKS.has(nb)) { grounded.add(k); stack.push(k) }
+      }
+    }
+
+    // Flood through structural neighbors.
+    const dirs: [number, number, number][] = [
+      [1, 0, 0], [-1, 0, 0],
+      [0, 1, 0], [0, -1, 0],
+      [0, 0, 1], [0, 0, -1],
+    ]
+    while (stack.length > 0) {
+      const k = stack.pop()!
+      const [x, y, z] = unpack(k)
+      for (const [dx, dy, dz] of dirs) {
+        const nx = x + dx, ny = y + dy, nz = z + dz
+        if (nx < x0 || nx > x1 || nz < z0 || nz > z1 || ny < y0 || ny > y1) continue
+        const nk = pack(nx, ny, nz)
+        if (!cells.has(nk) || grounded.has(nk)) continue
+        grounded.add(nk); stack.push(nk)
+      }
+    }
+
+    // Whatever wasn't reached -> collapse.
+    for (const [k, b] of cells) {
+      if (grounded.has(k)) continue
+      const [x, y, z] = unpack(k)
+      this.collapseQueue.push({ wx: x, wy: y, wz: z, block: b })
+    }
+  }
+
+  consumeCollapseQueue(): Array<{ wx: number; wy: number; wz: number; block: number }> {
+    const out = this.collapseQueue
+    this.collapseQueue = []
+    return out
   }
 
   // Public helpers the falling-block module uses to mutate voxels and rebuild meshes.
@@ -397,251 +495,291 @@ function patchEmissiveShader(mat: THREE.MeshLambertMaterial) {
   }
 }
 
-function cityDensity(wx: number, wz: number): number {
-  const r = Math.hypot(wx, wz)
-  if (r < CITY_RADIUS - CITY_FALLOFF) return 1.0
-  if (r > CITY_RADIUS) return 0.0
-  const t = 1.0 - (r - (CITY_RADIUS - CITY_FALLOFF)) / CITY_FALLOFF
-  return Math.max(0, Math.min(1, t))
+// Ridge-shaped terrain accent: turns smooth FBM into sharper ridges/valleys.
+function ridge(x: number, z: number): number {
+  const n = fbm2D(x * RIDGE_SCALE, z * RIDGE_SCALE, SEED ^ 0x3D6E, 3)
+  const r = 1 - Math.abs(n - 0.5) * 2
+  return r * r
 }
 
-// Roads form a 32-unit grid (8 chunks would be too wide). Width = 3 blocks, asphalt + a line down the middle.
-const ROAD_GRID = 32
-const ROAD_WIDTH = 3
+type WonderKind = 'none' | 'ziggurat' | 'obelisk' | 'arch' | 'megatree' | 'spire'
 
-function isRoadCell(wx: number, wz: number): boolean {
-  const half = Math.floor(ROAD_WIDTH / 2)
-  // road tiles on lines x % ROAD_GRID in [-half, +half], wrapped to handle negatives
-  const mx = ((wx % ROAD_GRID) + ROAD_GRID) % ROAD_GRID
-  const mz = ((wz % ROAD_GRID) + ROAD_GRID) % ROAD_GRID
-  return mx <= half || mx >= ROAD_GRID - half || mz <= half || mz >= ROAD_GRID - half
+function wonderForChunk(cx: number, cz: number): WonderKind {
+  // ~22% of chunks carry a wonder. Keep deterministic per (cx, cz).
+  const roll = hash01(cx, cz, SEED ^ 0xB1D8)
+  if (roll > 0.22) return 'none'
+  // Pick which kind based on a second hash.
+  const pick = hash01(cx, cz, SEED ^ 0x77AA)
+  if (pick < 0.22) return 'ziggurat'
+  if (pick < 0.46) return 'obelisk'
+  if (pick < 0.62) return 'arch'
+  if (pick < 0.80) return 'megatree'
+  return 'spire'
 }
 
-function isRoadLineCell(wx: number, wz: number): boolean {
-  const mx = ((wx % ROAD_GRID) + ROAD_GRID) % ROAD_GRID
-  const mz = ((wz % ROAD_GRID) + ROAD_GRID) % ROAD_GRID
-  // Center-line dashes in the middle of the road
-  const onXLine = mx === 0 && (mz % 4 === 0) && mz > ROAD_WIDTH && mz < ROAD_GRID - ROAD_WIDTH
-  const onZLine = mz === 0 && (mx % 4 === 0) && mx > ROAD_WIDTH && mx < ROAD_GRID - ROAD_WIDTH
-  return onXLine || onZLine
-}
-
-// Lamp posts at road intersection corners.
-function isLampCell(wx: number, wz: number): boolean {
-  const half = Math.floor(ROAD_WIDTH / 2)
-  const mx = ((wx % ROAD_GRID) + ROAD_GRID) % ROAD_GRID
-  const mz = ((wz % ROAD_GRID) + ROAD_GRID) % ROAD_GRID
-  const justOffX = mx === half + 1 || mx === ROAD_GRID - half - 1
-  const justOffZ = mz === half + 1 || mz === ROAD_GRID - half - 1
-  return justOffX && justOffZ
-}
-
-interface BuildingSpec {
-  cellX: number   // chunk-local x of NW corner
-  cellZ: number
-  width: number
-  depth: number
-  height: number
-  dark: boolean
-  litSeed: number
-}
-
-function buildingForChunk(c: Chunk): BuildingSpec | null {
-  const baseX = c.cx * CHUNK_SIZE
-  const baseZ = c.cz * CHUNK_SIZE
-  const center = cityDensity(baseX + CHUNK_SIZE / 2, baseZ + CHUNK_SIZE / 2)
-  if (center <= 0) return null
-
-  const roll = hash01(c.cx, c.cz, SEED ^ 0xB1D8)
-  // density: certain in core, sparse at edge
-  if (roll > 0.05 + 0.85 * center) return null
-
-  const w = 4 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0x77AA) * 5) // 4..8
-  const d = 4 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0x33BB) * 5)
-  // Height scales with city density — taller toward center.
-  const maxH = Math.floor(10 + center * 36)
-  const h = 8 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xEE12) * (maxH - 8))
-  // Pick a NW corner that fits, keeping clear of chunk edges to leave room for the street grid.
-  // Center the footprint, then nudge by a small deterministic offset.
-  const slackX = CHUNK_SIZE - w - 2
-  const slackZ = CHUNK_SIZE - d - 2
-  const offX = 1 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0x1234) * Math.max(1, slackX))
-  const offZ = 1 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0x5678) * Math.max(1, slackZ))
-  return {
-    cellX: offX,
-    cellZ: offZ,
-    width: w,
-    depth: d,
-    height: h,
-    dark: hash01(c.cx, c.cz, SEED ^ 0x0FF0) > 0.55,
-    litSeed: Math.floor(hash01(c.cx, c.cz, SEED ^ 0xABCD) * 0xFFFF),
-  }
-}
-
-function placeBuilding(c: Chunk, spec: BuildingSpec, groundY: number[][]) {
-  // Use median ground level under the footprint so we don't float on a hillside.
+function medianBase(groundY: number[][], lx0: number, lz0: number, w: number, d: number): number {
   const samples: number[] = []
-  for (let lx = spec.cellX; lx < spec.cellX + spec.width; lx++) {
-    for (let lz = spec.cellZ; lz < spec.cellZ + spec.depth; lz++) {
+  for (let lx = lx0; lx < lx0 + w; lx++) {
+    for (let lz = lz0; lz < lz0 + d; lz++) {
+      if (lx < 0 || lx >= CHUNK_SIZE || lz < 0 || lz >= CHUNK_SIZE) continue
       samples.push(groundY[lx][lz])
     }
   }
+  if (samples.length === 0) return SEA_LEVEL
   samples.sort((a, b) => a - b)
-  const base = samples[Math.floor(samples.length / 2)]
-  if (base <= SEA_LEVEL + 1) return // no buildings on beaches
+  return samples[Math.floor(samples.length / 2)]
+}
 
-  const wall = spec.dark ? CONCRETE_DARK : CONCRETE_LIGHT
-  const altWindow = spec.dark ? GLASS_LIT_YELLOW : GLASS_DARK
+function placeZiggurat(c: Chunk, groundY: number[][]) {
+  const cxLocal = 4 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xA001) * 6) // 4..9
+  const czLocal = 4 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xA002) * 6)
+  const baseW = 12
+  const base = medianBase(groundY, cxLocal - baseW / 2, czLocal - baseW / 2, baseW, baseW)
+  if (base <= SEA_LEVEL) return
+  const tiers = 5
+  const tierH = 4
+  const dark = hash01(c.cx, c.cz, SEED ^ 0xA003) > 0.5
+  const wall = dark ? CONCRETE_DARK : CONCRETE_LIGHT
 
-  // Some buildings step in halfway up — narrower upper tier, terraced rooftops at the setback.
-  const stepRoll = hash01(c.cx, c.cz, SEED ^ 0x71E5)
-  const stepped = stepRoll > 0.55 && spec.width > 4 && spec.depth > 4 && spec.height > 14
-  const stepAt = stepped ? base + Math.floor(spec.height * (0.45 + stepRoll * 0.2)) : -1
-  const upperShrink = stepped ? 1 : 0
-  const upperCellX = spec.cellX + upperShrink
-  const upperCellZ = spec.cellZ + upperShrink
-  const upperW = spec.width - upperShrink * 2
-  const upperD = spec.depth - upperShrink * 2
-
-  const top = base + spec.height
-
-  for (let ly = base + 1; ly <= top; ly++) {
-    const tierTopHalf = stepped && ly > stepAt
-    const cellX = tierTopHalf ? upperCellX : spec.cellX
-    const cellZ = tierTopHalf ? upperCellZ : spec.cellZ
-    const w = tierTopHalf ? upperW : spec.width
-    const d = tierTopHalf ? upperD : spec.depth
-
-    for (let lx = cellX; lx < cellX + w; lx++) {
-      for (let lz = cellZ; lz < cellZ + d; lz++) {
-        const isEdgeX = lx === cellX || lx === cellX + w - 1
-        const isEdgeZ = lz === cellZ || lz === cellZ + d - 1
-        if (ly === top) {
-          c.set(lx, ly, lz, ROOF)
-        } else if (isEdgeX || isEdgeZ) {
-          const wallRow = (ly - base) % 2 === 0
-          const wallCol = ((lx + lz + spec.litSeed) % 2) === 0
-          if (wallRow && wallCol && ly > base + 2) {
-            const lit = hash01(c.cx * 31 + lx, c.cz * 31 + lz, SEED ^ 0x9C1E) > 0.55
+  for (let t = 0; t < tiers; t++) {
+    const half = Math.floor(baseW / 2) - t * 2
+    if (half <= 0) break
+    const y0 = base + 1 + t * tierH
+    for (let dy = 0; dy < tierH; dy++) {
+      const y = y0 + dy
+      for (let dx = -half; dx <= half; dx++) {
+        for (let dz = -half; dz <= half; dz++) {
+          const lx = cxLocal + dx, lz = czLocal + dz
+          if (lx < 0 || lx >= CHUNK_SIZE || lz < 0 || lz >= CHUNK_SIZE) continue
+          if (y < 0 || y >= CHUNK_HEIGHT) continue
+          // Hollow interior on the top face of each tier — leave a thin shell.
+          const isEdge = dx === -half || dx === half || dz === -half || dz === half
+          if (dy === tierH - 1) {
+            c.set(lx, y, lz, ROOF)
+          } else if (isEdge) {
+            // Window slits halfway up each tier.
+            const lit = (y - y0) === Math.floor(tierH / 2) && ((dx + dz) % 2 === 0)
             if (lit) {
-              const pick = LIT_WINDOWS[(spec.litSeed + lx + lz) % LIT_WINDOWS.length]
-              c.set(lx, ly, lz, pick)
+              const pick = LIT_WINDOWS[(t + lx + lz) % LIT_WINDOWS.length]
+              c.set(lx, y, lz, pick)
             } else {
-              c.set(lx, ly, lz, altWindow)
+              c.set(lx, y, lz, wall)
             }
-          } else {
-            c.set(lx, ly, lz, wall)
+          } else if (dy === 0) {
+            // Floor of this tier — also wall so the structure has continuous internal support.
+            c.set(lx, y, lz, wall)
           }
         }
       }
     }
-
-    // Step terrace: lay a thin roof slab where the building shrinks.
-    if (stepped && ly === stepAt + 1) {
-      for (let lx = spec.cellX; lx < spec.cellX + spec.width; lx++) {
-        for (let lz = spec.cellZ; lz < spec.cellZ + spec.depth; lz++) {
-          if (lx < cellX || lx >= cellX + w || lz < cellZ || lz >= cellZ + d) {
-            // outside the upper footprint but inside the lower — that's the terrace
-            const present = c.get(lx, ly, lz)
-            if (present === AIR) c.set(lx, ly, lz, ROOF)
-          }
-        }
-      }
-      // Sprinkle planter leaves around the terrace edge so towers look overgrown.
-      const greens = [LEAVES, LEAVES, LEAVES, FLOWER_PINK, FLOWER_YELLOW]
-      for (let lx = spec.cellX; lx < spec.cellX + spec.width; lx++) {
-        for (let lz = spec.cellZ; lz < spec.cellZ + spec.depth; lz++) {
-          if (lx < cellX || lx >= cellX + w || lz < cellZ || lz >= cellZ + d) {
-            const plant = hash01(c.cx * 17 + lx, c.cz * 17 + lz, SEED ^ 0xCAFE)
-            if (plant > 0.5) {
-              const pick = greens[Math.floor(plant * greens.length) % greens.length]
-              if (c.get(lx, ly + 1, lz) === AIR) c.set(lx, ly + 1, lz, pick)
-            }
-          }
-        }
-      }
+    if (t === tiers - 1) {
+      // Capstone: a single lit bulb on top.
+      const cap = base + 1 + tiers * tierH
+      if (cap < CHUNK_HEIGHT) c.set(cxLocal, cap, czLocal, LAMP_BULB)
     }
-  }
-
-  // Vine columns: hang LEAVES down from upper edges along one face. Reads "jungle".
-  const vineRoll = hash01(c.cx, c.cz, SEED ^ 0xB155)
-  if (vineRoll > 0.35) {
-    const face = Math.floor(vineRoll * 4) % 4
-    const vineLen = 3 + Math.floor(vineRoll * 6)
-    const vineStartY = top - 1
-    for (let i = 0; i < vineLen; i++) {
-      const ly = vineStartY - i
-      if (ly <= base + 1) break
-      const place = (lx: number, lz: number) => {
-        if (c.get(lx, ly, lz) === AIR) c.set(lx, ly, lz, LEAVES)
-      }
-      if (face === 0) {
-        const lz = spec.cellZ - 1
-        if (lz >= 0) for (let lx = spec.cellX + 1; lx < spec.cellX + spec.width - 1; lx += 2) place(lx, lz)
-      } else if (face === 1) {
-        const lz = spec.cellZ + spec.depth
-        if (lz < CHUNK_SIZE) for (let lx = spec.cellX + 1; lx < spec.cellX + spec.width - 1; lx += 2) place(lx, lz)
-      } else if (face === 2) {
-        const lx = spec.cellX - 1
-        if (lx >= 0) for (let lz = spec.cellZ + 1; lz < spec.cellZ + spec.depth - 1; lz += 2) place(lx, lz)
-      } else {
-        const lx = spec.cellX + spec.width
-        if (lx < CHUNK_SIZE) for (let lz = spec.cellZ + 1; lz < spec.cellZ + spec.depth - 1; lz += 2) place(lx, lz)
-      }
-    }
-  }
-
-  // Rooftop garden: drop leaves/flowers on top tier roof.
-  const roofGardenRoll = hash01(c.cx, c.cz, SEED ^ 0x6A8D)
-  if (roofGardenRoll > 0.4) {
-    const cellX = stepped ? upperCellX : spec.cellX
-    const cellZ = stepped ? upperCellZ : spec.cellZ
-    const w = stepped ? upperW : spec.width
-    const d = stepped ? upperD : spec.depth
-    for (let lx = cellX + 1; lx < cellX + w - 1; lx++) {
-      for (let lz = cellZ + 1; lz < cellZ + d - 1; lz++) {
-        const r = hash01(c.cx * 23 + lx, c.cz * 23 + lz, SEED ^ 0x33A1)
-        if (r > 0.65) {
-          const block = r > 0.92 ? FLOWER_BLOCKS[Math.floor(r * 1000) % FLOWER_BLOCKS.length] : LEAVES
-          if (c.get(lx, top + 1, lz) === AIR) c.set(lx, top + 1, lz, block)
-        }
-      }
-    }
-  }
-
-  // Rooftop lamp on tall towers — a single yellow bulb to suggest aircraft warning lights.
-  if (spec.height > 18) {
-    const cxLocal = spec.cellX + Math.floor(spec.width / 2)
-    const czLocal = spec.cellZ + Math.floor(spec.depth / 2)
-    c.set(cxLocal, top + 1, czLocal, LAMP_POST)
-    c.set(cxLocal, top + 2, czLocal, LAMP_BULB)
   }
 }
 
-// Floating island: a deterministic island of stone+grass with foliage, hovering above the chunk.
-// Reads "weird modular jungle" — flight makes them reachable.
+function placeObelisk(c: Chunk, groundY: number[][]) {
+  const cxLocal = 3 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xB001) * 9)
+  const czLocal = 3 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xB002) * 9)
+  const base = medianBase(groundY, cxLocal - 1, czLocal - 1, 2, 2)
+  if (base <= SEA_LEVEL) return
+  const height = 28 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xB003) * 14) // 28..41
+  const dark = hash01(c.cx, c.cz, SEED ^ 0xB004) > 0.5
+  const wall = dark ? CONCRETE_DARK : CONCRETE_LIGHT
+
+  for (let dy = 1; dy <= height; dy++) {
+    const y = base + dy
+    if (y >= CHUNK_HEIGHT) break
+    // 2x2 column most of the way, taper to 1x1 in the top 4.
+    const taper = dy > height - 4
+    if (taper) {
+      c.set(cxLocal, y, czLocal, wall)
+    } else {
+      for (let ox = 0; ox <= 1; ox++) for (let oz = 0; oz <= 1; oz++) {
+        c.set(cxLocal + ox, y, czLocal + oz, wall)
+      }
+    }
+  }
+  // Pinnacle lamp.
+  const topY = base + height + 1
+  if (topY < CHUNK_HEIGHT - 1) {
+    c.set(cxLocal, topY, czLocal, LAMP_BULB)
+  }
+  // A few lit window glints partway up.
+  const litColor = LIT_WINDOWS[Math.floor(hash01(c.cx, c.cz, SEED ^ 0xB005) * LIT_WINDOWS.length) % LIT_WINDOWS.length]
+  const midY = base + Math.floor(height * 0.55)
+  if (midY < CHUNK_HEIGHT - 1) c.set(cxLocal, midY, czLocal, litColor)
+}
+
+function placeArch(c: Chunk, groundY: number[][]) {
+  const orient = hash01(c.cx, c.cz, SEED ^ 0xC001) > 0.5 ? 'x' : 'z'
+  const w = 11 // arch span
+  const cxLocal = orient === 'x' ? 2 : 6 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xC002) * 4)
+  const czLocal = orient === 'z' ? 2 : 6 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xC003) * 4)
+  const dark = hash01(c.cx, c.cz, SEED ^ 0xC004) > 0.5
+  const wall = dark ? CONCRETE_DARK : CONCRETE_LIGHT
+
+  // Use ground at the arch's mid-point for the base.
+  const midLx = orient === 'x' ? cxLocal + Math.floor(w / 2) : cxLocal
+  const midLz = orient === 'z' ? czLocal + Math.floor(w / 2) : czLocal
+  if (midLx < 0 || midLx >= CHUNK_SIZE || midLz < 0 || midLz >= CHUNK_SIZE) return
+  const base = groundY[midLx][midLz]
+  if (base <= SEA_LEVEL) return
+
+  const thickness = 2
+  const pierH = 9
+  const archH = 6 // semi-circle radius
+  // Two piers + a semi-circular bridge.
+  for (let i = 0; i < w; i++) {
+    const lx = orient === 'x' ? cxLocal + i : cxLocal
+    const lz = orient === 'z' ? czLocal + i : czLocal
+    if (lx < 0 || lx >= CHUNK_SIZE || lz < 0 || lz >= CHUNK_SIZE) continue
+
+    // Piers at the two ends.
+    if (i < thickness || i >= w - thickness) {
+      for (let dy = 1; dy <= pierH; dy++) {
+        const y = base + dy
+        if (y >= CHUNK_HEIGHT) break
+        c.set(lx, y, lz, wall)
+      }
+    }
+    // Semi-circle arch overhead.
+    const span = w - thickness * 2 - 1
+    if (i >= thickness && i <= w - 1 - thickness) {
+      const t = (i - thickness) / span
+      const u = (t - 0.5) * 2 // -1..1 across span
+      const archY = Math.round(base + pierH + archH * Math.sqrt(Math.max(0, 1 - u * u)))
+      const slabY = base + pierH + archH
+      // Drop a 1-thick slab from archY up to slabY to form a flat top + curved underside.
+      for (let y = archY; y <= slabY; y++) {
+        if (y >= CHUNK_HEIGHT) break
+        c.set(lx, y, lz, wall)
+      }
+    }
+  }
+  // Lit windows in each pier.
+  const litColor = LIT_WINDOWS[Math.floor(hash01(c.cx, c.cz, SEED ^ 0xC005) * LIT_WINDOWS.length) % LIT_WINDOWS.length]
+  const midPierY = base + 4
+  if (midPierY < CHUNK_HEIGHT) {
+    const lxA = orient === 'x' ? cxLocal : cxLocal
+    const lzA = orient === 'z' ? czLocal : czLocal
+    const lxB = orient === 'x' ? cxLocal + w - 1 : cxLocal
+    const lzB = orient === 'z' ? czLocal + w - 1 : czLocal
+    if (lxA >= 0 && lxA < CHUNK_SIZE && lzA >= 0 && lzA < CHUNK_SIZE) c.set(lxA, midPierY, lzA, litColor)
+    if (lxB >= 0 && lxB < CHUNK_SIZE && lzB >= 0 && lzB < CHUNK_SIZE) c.set(lxB, midPierY, lzB, litColor)
+  }
+}
+
+function placeMegaTree(c: Chunk, groundY: number[][]) {
+  const cxLocal = 4 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xD001) * 8)
+  const czLocal = 4 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xD002) * 8)
+  const base = groundY[cxLocal][czLocal]
+  if (base <= SEA_LEVEL) return
+  const trunkH = 18 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xD003) * 10)
+  // 2x2 trunk.
+  for (let dy = 1; dy <= trunkH; dy++) {
+    const y = base + dy
+    if (y >= CHUNK_HEIGHT) break
+    for (let ox = 0; ox <= 1; ox++) for (let oz = 0; oz <= 1; oz++) {
+      c.set(cxLocal + ox, y, czLocal + oz, WOOD)
+    }
+  }
+  // Big leafy canopy (radius 4, two layers).
+  const canopyY = base + trunkH
+  for (let dy = -1; dy <= 2; dy++) {
+    const y = canopyY + dy
+    if (y >= CHUNK_HEIGHT) break
+    const r = dy === 2 ? 1 : dy === -1 ? 3 : 4
+    for (let dx = -r; dx <= r; dx++) {
+      for (let dz = -r; dz <= r; dz++) {
+        const lx = cxLocal + dx, lz = czLocal + dz
+        if (lx < 0 || lx >= CHUNK_SIZE || lz < 0 || lz >= CHUNK_SIZE) continue
+        if (dx * dx + dz * dz > r * r) continue
+        if (c.get(lx, y, lz) === AIR) c.set(lx, y, lz, LEAVES)
+      }
+    }
+  }
+  // Sprinkle flowers in canopy.
+  const fseed = Math.floor(hash01(c.cx, c.cz, SEED ^ 0xD004) * 1000)
+  for (let dx = -3; dx <= 3; dx++) {
+    for (let dz = -3; dz <= 3; dz++) {
+      const lx = cxLocal + dx, lz = czLocal + dz
+      if (lx < 0 || lx >= CHUNK_SIZE || lz < 0 || lz >= CHUNK_SIZE) continue
+      const fr = hash01(c.cx * 11 + lx, c.cz * 11 + lz, SEED ^ 0xD005)
+      if (fr > 0.85 && c.get(lx, canopyY + 1, lz) === LEAVES) {
+        c.set(lx, canopyY + 1, lz, FLOWER_BLOCKS[(fseed + lx + lz) % FLOWER_BLOCKS.length])
+      }
+    }
+  }
+}
+
+function placeSpire(c: Chunk, groundY: number[][]) {
+  const cxLocal = 3 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xE001) * 9)
+  const czLocal = 3 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xE002) * 9)
+  const base = medianBase(groundY, cxLocal - 2, czLocal - 2, 4, 4)
+  if (base <= SEA_LEVEL) return
+  const totalH = 36 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xE003) * 14) // 36..49
+  const dark = hash01(c.cx, c.cz, SEED ^ 0xE004) > 0.5
+  const wall = dark ? CONCRETE_DARK : CONCRETE_LIGHT
+  // Telescoping spire: 4x4 -> 3x3 -> 2x2 -> 1x1.
+  const sections = [
+    { from: 1, to: Math.floor(totalH * 0.45), size: 2 },
+    { from: Math.floor(totalH * 0.45) + 1, to: Math.floor(totalH * 0.75), size: 1 },
+    { from: Math.floor(totalH * 0.75) + 1, to: totalH, size: 0 },
+  ]
+  for (const sec of sections) {
+    for (let dy = sec.from; dy <= sec.to; dy++) {
+      const y = base + dy
+      if (y >= CHUNK_HEIGHT) break
+      const half = sec.size
+      for (let dx = -half; dx <= half; dx++) {
+        for (let dz = -half; dz <= half; dz++) {
+          const lx = cxLocal + dx, lz = czLocal + dz
+          if (lx < 0 || lx >= CHUNK_SIZE || lz < 0 || lz >= CHUNK_SIZE) continue
+          const isEdge = dx === -half || dx === half || dz === -half || dz === half
+          if (sec.size === 0 || isEdge) {
+            // Lit windows on the bigger section, plain wall higher up.
+            if (sec.size === 2 && (dy % 4 === 1) && (dx === -half || dx === half) && dz === 0) {
+              const pick = LIT_WINDOWS[(lx + lz) % LIT_WINDOWS.length]
+              c.set(lx, y, lz, pick)
+            } else {
+              c.set(lx, y, lz, wall)
+            }
+          }
+        }
+      }
+    }
+  }
+  // Tip lamp.
+  if (base + totalH + 1 < CHUNK_HEIGHT) c.set(cxLocal, base + totalH + 1, czLocal, LAMP_BULB)
+}
+
+// Sky archipelago: bigger, more dramatic floating islands at multiple altitudes,
+// often topped with a small monument/spire so flight reads "go up and explore."
 function placeFloatingIsland(c: Chunk) {
   const roll = hash01(c.cx, c.cz, SEED ^ 0xF10A7)
-  // Higher chance over city footprint so the skyline gets surreal.
-  const cd = cityDensity(c.cx * CHUNK_SIZE + CHUNK_SIZE / 2, c.cz * CHUNK_SIZE + CHUNK_SIZE / 2)
-  const threshold = 0.85 - cd * 0.25
-  if (roll < threshold) return
+  if (roll < 0.62) return
 
-  const cellX = 4 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xF10B1) * 6)
-  const cellZ = 4 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xF10C2) * 6)
-  const radius = 2 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xF10D3) * 3)
-  const altitude = 55 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xF10E4) * 28)
+  const cellX = 4 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xF10B1) * 8)
+  const cellZ = 4 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xF10C2) * 8)
+  const radius = 4 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xF10D3) * 5) // 4..8
+  const altitude = 50 + Math.floor(hash01(c.cx, c.cz, SEED ^ 0xF10E4) * 36) // 50..85
   const flavor = hash01(c.cx, c.cz, SEED ^ 0xF10F5)
 
-  // Disc body: stone underneath, grass on top, taper to a point below for a "torn-off" look.
+  // Disc body: grass on top, dirt mid, stone taper below — irregular noise modulates the rim
+  // so islands look hand-torn rather than perfectly circular.
   for (let lx = cellX - radius; lx <= cellX + radius; lx++) {
     for (let lz = cellZ - radius; lz <= cellZ + radius; lz++) {
       if (lx < 0 || lx >= CHUNK_SIZE || lz < 0 || lz >= CHUNK_SIZE) continue
       const dx = lx - cellX
       const dz = lz - cellZ
       const r2 = dx * dx + dz * dz
-      if (r2 > radius * radius) continue
-      const depth = Math.max(1, Math.floor(radius - Math.sqrt(r2) + 1))
+      const rimNoise = hash01(c.cx * 9 + lx, c.cz * 9 + lz, SEED ^ 0x1B1A) * 1.4
+      const effective = (radius - rimNoise) * (radius - rimNoise)
+      if (r2 > effective) continue
+      const depth = Math.max(2, Math.floor(radius - Math.sqrt(r2) + 1))
       for (let dy = 0; dy < depth; dy++) {
         const ly = altitude - dy
         if (ly < 0 || ly >= CHUNK_HEIGHT) continue
@@ -649,8 +787,8 @@ function placeFloatingIsland(c: Chunk) {
         if (c.get(lx, ly, lz) === AIR) c.set(lx, ly, lz, block)
       }
       // Hanging vines beneath the rim.
-      if (r2 >= (radius - 1) * (radius - 1)) {
-        const vineLen = 2 + Math.floor(hash01(c.cx * 7 + lx, c.cz * 7 + lz, SEED ^ 0x1ABE) * 4)
+      if (r2 >= (radius - 2) * (radius - 2)) {
+        const vineLen = 2 + Math.floor(hash01(c.cx * 7 + lx, c.cz * 7 + lz, SEED ^ 0x1ABE) * 5)
         for (let v = 1; v <= vineLen; v++) {
           const ly = altitude - depth - v + 1
           if (ly < 0) break
@@ -660,15 +798,39 @@ function placeFloatingIsland(c: Chunk) {
     }
   }
 
-  // Top decor: a tree or a single lit-window lantern depending on flavor.
-  if (flavor > 0.55) {
+  // Top decor varies by flavor.
+  if (flavor < 0.3) {
+    // A small tree.
     placeTree(c, cellX, altitude + 1, cellZ)
+  } else if (flavor < 0.55) {
+    // A standing monolith on the island.
+    const h = 6 + Math.floor(flavor * 12)
+    const wall = flavor > 0.45 ? CONCRETE_DARK : CONCRETE_LIGHT
+    for (let dy = 1; dy <= h; dy++) {
+      const y = altitude + dy
+      if (y >= CHUNK_HEIGHT) break
+      c.set(cellX, y, cellZ, wall)
+    }
+    if (altitude + h + 1 < CHUNK_HEIGHT) c.set(cellX, altitude + h + 1, cellZ, LAMP_BULB)
+  } else if (flavor < 0.8) {
+    // A two-tier ringed plinth with a lit core.
+    for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
+      const lx = cellX + dx, lz = cellZ + dz
+      if (lx < 0 || lx >= CHUNK_SIZE || lz < 0 || lz >= CHUNK_SIZE) continue
+      if (altitude + 1 < CHUNK_HEIGHT) c.set(lx, altitude + 1, lz, CONCRETE_LIGHT)
+    }
+    if (altitude + 2 < CHUNK_HEIGHT) c.set(cellX, altitude + 2, cellZ, CONCRETE_DARK)
+    const pick = LIT_WINDOWS[Math.floor(flavor * 100) % LIT_WINDOWS.length]
+    if (altitude + 3 < CHUNK_HEIGHT) c.set(cellX, altitude + 3, cellZ, pick)
   } else {
-    // A small block-art monument: a lamp post + lit window on top.
-    c.set(cellX, altitude + 1, cellZ, LAMP_POST)
-    c.set(cellX, altitude + 2, cellZ, LAMP_POST)
-    const litPick = LIT_WINDOWS[Math.floor(flavor * 100) % LIT_WINDOWS.length]
-    c.set(cellX, altitude + 3, cellZ, litPick)
+    // A taller spire reaching higher into the sky.
+    const h = 10 + Math.floor(flavor * 12)
+    for (let dy = 1; dy <= h; dy++) {
+      const y = altitude + dy
+      if (y >= CHUNK_HEIGHT) break
+      c.set(cellX, y, cellZ, CONCRETE_LIGHT)
+    }
+    if (altitude + h + 1 < CHUNK_HEIGHT) c.set(cellX, altitude + h + 1, cellZ, LAMP_BULB)
   }
 
   // Sprinkle flowers around the disc edge.
@@ -691,7 +853,7 @@ function placeFloatingIsland(c: Chunk) {
 function generateChunk(c: Chunk) {
   const baseX = c.cx * CHUNK_SIZE
   const baseZ = c.cz * CHUNK_SIZE
-  // Pass 1: terrain + roads + lamps + flowers/trees in the countryside.
+  // Pass 1: wild terrain — FBM + ridged accent gives mountains, valleys, mesa shelves.
   const groundY: number[][] = []
   for (let lx = 0; lx < CHUNK_SIZE; lx++) {
     groundY.push([])
@@ -699,48 +861,26 @@ function generateChunk(c: Chunk) {
       const wx = baseX + lx
       const wz = baseZ + lz
       const n = fbm2D(wx * NOISE_SCALE, wz * NOISE_SCALE, SEED, 4)
-      let h = Math.floor(BASE_HEIGHT + (n - 0.5) * 2 * HEIGHT_AMPLITUDE)
-
-      // Inside the city footprint, flatten the terrain to a plaza level so streets aren't crooked.
-      const cd = cityDensity(wx, wz)
-      if (cd > 0) {
-        const plaza = SEA_LEVEL + 4
-        const blend = Math.min(1, cd * 1.6)
-        h = Math.round(h * (1 - blend) + plaza * blend)
-      }
-
-      const top = Math.max(1, Math.min(CHUNK_HEIGHT - 1, h))
+      const r = ridge(wx, wz)
+      let h = Math.floor(BASE_HEIGHT + (n - 0.5) * 2 * HEIGHT_AMPLITUDE + (r - 0.4) * RIDGE_AMP)
+      const top = Math.max(1, Math.min(CHUNK_HEIGHT - 6, h))
       groundY[lx].push(top)
-
-      const road = cd > 0.05 && isRoadCell(wx, wz)
 
       for (let y = 0; y <= top; y++) {
         let block: number
         if (y === 0) block = STONE
+        else if (top > SEA_LEVEL + 14 && y > top - 2) block = STONE // exposed rocky peaks
         else if (y < top - 3) block = STONE
         else if (y < top) block = DIRT
         else if (top <= SEA_LEVEL + 1) block = SAND
-        else if (road) block = isRoadLineCell(wx, wz) ? ROAD_LINE : ROAD
         else block = GRASS
         c.set(lx, y, lz, block)
       }
 
-      if (road && cd > 0.05) {
-        // Lamp posts at intersection corners.
-        if (isLampCell(wx, wz)) {
-          c.set(lx, top + 1, lz, LAMP_POST)
-          c.set(lx, top + 2, lz, LAMP_POST)
-          c.set(lx, top + 3, lz, LAMP_BULB)
-        }
-        continue // no trees/flowers on roads
-      }
-
-      // Countryside / park decorations
-      if (top > SEA_LEVEL + 1 && top < CHUNK_HEIGHT - 6) {
+      // Scatter flowers + trees on grassy ground (not on peaks, not on beach).
+      if (top > SEA_LEVEL + 1 && top < SEA_LEVEL + 14 && top < CHUNK_HEIGHT - 6) {
         const roll = hash01(wx, wz, SEED ^ 0xABCDEF)
-        // Suppress trees inside dense city footprints, allow on the fringe / outside.
-        const treeThresh = 0.985 + cd * 0.012
-        if (roll > treeThresh && lx >= 2 && lx < CHUNK_SIZE - 2 && lz >= 2 && lz < CHUNK_SIZE - 2) {
+        if (roll > 0.987 && lx >= 2 && lx < CHUNK_SIZE - 2 && lz >= 2 && lz < CHUNK_SIZE - 2) {
           placeTree(c, lx, top + 1, lz)
         } else {
           const flowerRoll = hash01(wx, wz, SEED ^ 0x4F10E2)
@@ -753,22 +893,15 @@ function generateChunk(c: Chunk) {
     }
   }
 
-  // Pass 2: building (max one per chunk for now).
-  const spec = buildingForChunk(c)
-  if (spec) {
-    // Don't place a building over road cells — bail if any footprint cell is a road.
-    let blocked = false
-    for (let lx = spec.cellX; lx < spec.cellX + spec.width && !blocked; lx++) {
-      for (let lz = spec.cellZ; lz < spec.cellZ + spec.depth && !blocked; lz++) {
-        const wx = baseX + lx
-        const wz = baseZ + lz
-        if (cityDensity(wx, wz) > 0.05 && isRoadCell(wx, wz)) blocked = true
-      }
-    }
-    if (!blocked) placeBuilding(c, spec, groundY)
-  }
+  // Pass 2: one wonder per chunk (sometimes).
+  const kind = wonderForChunk(c.cx, c.cz)
+  if (kind === 'ziggurat') placeZiggurat(c, groundY)
+  else if (kind === 'obelisk') placeObelisk(c, groundY)
+  else if (kind === 'arch') placeArch(c, groundY)
+  else if (kind === 'megatree') placeMegaTree(c, groundY)
+  else if (kind === 'spire') placeSpire(c, groundY)
 
-  // Pass 3: floating sky island (sometimes).
+  // Pass 3: sky archipelago — much more common than before, dramatic mid-altitude floaters.
   placeFloatingIsland(c)
 }
 

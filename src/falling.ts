@@ -42,6 +42,27 @@ export class FallingBlocks {
     for (const c of world.consumeCarvedColumns()) {
       this.pending.push({ wx: c.wx, wz: c.wz, startY: c.topY + 1, count: 0 })
     }
+    // Pull any blocks left floating after a blast (Jenga collapse) and spawn each as a
+    // tumbling falling-block.
+    const collapse = world.consumeCollapseQueue()
+    if (collapse.length > 0) {
+      const dirty = new Set<string>()
+      let spawned = 0
+      const slotsAvailable = MAX_ACTIVE - this.active.length
+      for (const item of collapse) {
+        if (spawned >= slotsAvailable) {
+          // Defer overflow to the next tick by routing through pending columns; the
+          // column draining path handles slot pressure for us.
+          this.pending.push({ wx: item.wx, wz: item.wz, startY: item.wy, count: 0 })
+          continue
+        }
+        // Block may already be air (covered by column cascade); skip safely.
+        if (world.getBlock(item.wx, item.wy, item.wz) === 0) continue
+        this.spawn(item.wx, item.wz, item.wy, item.block, world, dirty, now)
+        spawned++
+      }
+      world.rebuildDirtyKeys(dirty)
+    }
     this.drainPending(world, now)
 
     // Process lowest-first so a stack of falling blocks resolves cleanly (lower one snaps
